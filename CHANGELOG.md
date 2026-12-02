@@ -4,6 +4,19 @@ Todas as mudanças notáveis deste projeto são documentadas aqui. O formato seg
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento
 segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [2.1.15] - 2026-12-02
+
+### Sincronização Upstream (GoLiveBypass 2.0.19 a 2.0.21 Estáveis)
+- **Atualização (Windows):** update já baixado é aplicado sozinho na abertura quando a atualização automática está ligada.
+- **WireSock:** download do instalador tenta de novo e explica quando o servidor está temporariamente indisponível.
+- **Proton:** seleção manual de rota usa os 15 s de prazo; a medição diz por que cada servidor falhou.
+- **Linux:** uma senha do sudo por troca de rota com o túnel ativo e antes de desativar; status e desinstalação enxergam netns com `/run/netns` 0700.
+- **Instalador:** Equibop pelo "Equicord Location" e fallback sem API do GitHub.
+
+### Recursos Exclusivos do Fork PgLESv Preservados
+- Relato remoto continua fora da GUI (envio pela API e formulário descartados).
+- Americas para conta paga, "Teste de velocidade ao abrir", restauração automática sem `--hidden` e card de atualização.
+
 ## [2.1.14] - 2026-11-24
 
 ### Sincronização Upstream (GoLiveBypass 2.0.17 e 2.0.18 Estáveis)
