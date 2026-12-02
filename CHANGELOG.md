@@ -4,6 +4,12 @@ Todas as mudanças notáveis deste projeto são documentadas aqui. O formato seg
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento
 segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [Unreleased]
+
+### Removido
+
+- Fork: cliente macOS (`golive-gui-mac/`), workflows `release-macos.yml` e `macos-tests.yml` e o job `macos` do `build-gui.yml`. O fork deixa de gerar ou publicar builds macOS; a regra para merges futuros do upstream está no `AGENTS.md`.
+
 ## [2.1.15] - 2026-12-02
 
 ### Sincronização Upstream (GoLiveBypass 2.0.19 a 2.0.21 Estáveis)
