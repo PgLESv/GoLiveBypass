@@ -340,6 +340,137 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased upstream]
 
+## [2.0.21] - 2026-11-30
+
+Versão estável que consolida a `2.0.21-beta-1` e a `2.0.21-beta-2`, sem mudanças adicionais: a seleção manual de rota passa a ter os 15 s que a GUI já esperava (#485, #486) e a medição diz o motivo de cada rota reprovada (#491, #492, #493). O detalhe de cada uma está nas seções das betas abaixo.
+
+## [2.0.21-beta-2] - 2026-11-30
+
+### Adicionado
+
+- **Medição de rota Proton: cada rota reprovada passa a dizer o que falhou (#491, #492, #493; #485, #486).** Os relatos da otimização chegam só com `nenhum servidor concluiu download e upload pelo túnel`, e os da rota manual com `manual route preflight failed: … context deadline exceeded`, sem pista do motivo. O helper publicava só sucesso ou falha de cada candidata, a GUI descartava os outros campos do progresso e o `stderrTail` do log guardava o começo do stderr (o ping), não o fim. Nenhum limite mudou: orçamentos, tentativas, endpoints e o User-Agent da medição são os mesmos. Agora:
+  - **Helper:** cada candidata reprovada sai no `GOLIVE_PROGRESS` com `elapsedMs` (que a GUI descartava e a `-manual-probe` não mandava), a classe da falha (`errorClass`) e a requisição que falhou (`errorStep`: `preflight`, `discord`, `aquecimento`, `latencia`, `download` ou `upload`). Vale para a verificação rápida, inclusive a `-manual-probe` e a repetição serial depois da verificação paralela, e para a medição. As classes são `configuracao`, `tunel`, `dns`, `conexao`, `tls`, `sem_primeiro_byte`, `http_<status>`, `leitura_curta`, `resposta_invalida`, `tempo_esgotado` e `outro`, e o README de `tools/proton-confgen` diz como cada uma é detectada. O estágio de cada requisição vem de um `httptrace` que só observa; `tunel` (o handshake WireGuard nunca concluiu) vem do estado do dispositivo, lido depois da falha.
+  - **Erro final:** quando nenhuma rota passa, a mensagem de sempre ganha no fim a contagem por classe: `nenhum servidor concluiu download e upload pelo túnel; a rota anterior foi preservada (6 tempo_esgotado, 4 sem_primeiro_byte, 2 http_429)`. O mesmo vale para `nenhum candidato respondeu pelo túnel na verificação rápida` e para o `context deadline exceeded` do limite global de 180 s. Na rota manual, classe e tempo vêm logo depois do prefixo, para sobreviver ao corte de 200 a 500 caracteres dos clientes: `manual route preflight failed (tunel, 15.0 s): …`.
+  - **GUI:** o progresso repassa os três campos, e cada rota reprovada vira um `warn` `rota candidata reprovada | fase=… server=… classe=… etapa=… elapsedMs=…`. A linha entra no ring buffer do relato, e a última, com a contagem, no resumo. A seleção manual passa a pedir `-progress-json` só para isso. A mensagem de erro da tela já traz a contagem, porque vem do helper.
+  - **`stderrTail`:** o `confgen.complete` de uma chamada que falhou guarda o fim do stderr, com o `logger.clipLogTail` novo. Os outros usos de `clipLogText` querem o começo e não mudaram: os argumentos do helper, o resultado e o stderr do WireSock (o marcador vem na frente) e o teto dos valores do log.
+
+  **Verificado:**
+  - `go test ./...` e `go vet ./...` em `tools/proton-confgen`, e `go test -race` nos pacotes alterados (`internal/speedtest` e `cmd/protonvpn-wg`). Os testes novos usam só servidores `httptest` locais e túneis WireGuard em espaço de usuário no loopback: 429, redirecionamento, servidor parado antes do primeiro byte e no meio do corpo (HTTP/1.1 e HTTP/2), conexão derrubada antes da resposta e no meio do corpo, corpo curto e longo, certificado não confiável, TLS sem resposta, conexão recusada, erro de DNS, handshake sem resposta (`tunel`) e conexão recusada com o handshake concluído (`conexao`). Sem o trace, sem a checagem do handshake, sem a repetição publicada ou sem a contagem, algum teste quebra;
+  - `golive-gui/tests/logger.test.ts`, `proton-speed-selection.test.ts` e `plugin-proton-helper-logging.test.ts`, com casos novos para o repasse dos campos, o log por rota (inclusive no resumo do relato e na rota manual) e o `stderrTail`; e `npm run typecheck:electron`;
+  - compatibilidade: o plugin, sem mudança, ignora os campos novos (teste novo com o `runConfgen` dele), e o `classifyFailure` do macOS, sem mudança, devolve o mesmo código para as mensagens antigas e as novas.
+
+  **Não verificado:** uma medição real contra a Proton e a Cloudflare, e as classes que as redes dos relatos vão mostrar. Isso só aparece quando eles mandarem o log de uma versão com esta mudança.
+
+  **Lacuna conhecida:**
+  - o plugin no Linux usa o `proton-confgen` embutido em `goLiveBypass/vpn-proton.ts`, que só ganha a classificação quando for regerado de `tools/proton-confgen` (como no #444). No Windows, o helper do plugin é compilado de `tools/proton-confgen` no workflow da release;
+  - o macOS só recebe o helper novo quando o app for recompilado (`golive-gui-mac/scripts/build-proton.mjs`). Mesmo assim, `nenhum servidor…` continua virando `no_servers`, com o texto fixo "Nenhum servidor free disponível agora." e sem a contagem; os outros erros a levam no detalhe;
+  - o plugin e o macOS não registram os campos por rota: só a mensagem final chega a eles.
+
+## [2.0.21-beta-1] - 2026-11-29
+
+### Corrigido
+
+- **Seleção manual de rota: a rota escolhida passa a ter os 15 s de teste que a GUI já permitia, em vez de 6 s (#485, #486).** A escolha manual manda o helper validar o servidor com `-manual-probe`, e essa validação estava presa ao mesmo orçamento de 6 s da triagem automática de finalistas (`candidateProbeTimeout`), dentro de um contexto externo de 15 s que nunca chegava a valer. Numa rota grátis distante, o handshake a frio mais DNS e TLS não cabiam nessa janela, e o helper devolvia `manual route preflight failed: … context deadline exceeded` — o erro que aparece nos dois relatos, com a rota anterior mantida e o usuário sem conseguir trocar de rota. Agora:
+  - `speedtest.ProbeManualCandidate` usa um orçamento próprio de 15 s, separado do `ProbeCandidate` de 6 s, para que o limite maior não afrouxe a triagem automática;
+  - o `main.go` dá 25 s ao contexto externo, para o orçamento interno de 15 s realmente valer.
+  O plugin, o macOS e a GUI já esperavam até 60 s (o plugin, 25 s) por esse helper, então nenhum chamador mudou.
+
+  **Verificado:** `go test ./...`, `go vet ./...` e `gofmt -l` em `tools/proton-confgen`.
+
+  **Não verificado:** a troca de rota numa rede real. **Lacuna conhecida:** o `proton-confgen` Linux embutido em `goLiveBypass/vpn-proton.ts` continua com o orçamento de 6 s até ser regerado de `tools/proton-confgen`, como no #444; no plugin Linux a seleção manual segue sujeita ao limite antigo.
+
+## [2.0.20] - 2026-11-28
+
+### Corrigido
+
+- **Linux: trocar de rota com o túnel ativo volta a pedir a senha do sudo uma vez só.** Desde a 2.0.20-beta-1, o `--uninstall` sempre autoriza o sudo antes de fechar o Discord (#473, a correção do #471). Os fluxos que desativam e reativam numa mesma operação passaram a pedir a senha duas vezes, porque o `linuxDeactivate` e o `linuxActivate` criavam cada um o próprio fallback de senha, com arquivo próprio:
+  - a seleção manual de rota com o bypass ativo pedia duas vezes, e o rollback dela podia pedir mais duas. Cancelar a primeira janela abria outra no rollback;
+  - o teste de velocidade com o bypass ativo pedia uma vez antes da medição e outra para reativar.
+
+  Agora a troca inteira é uma operação só. Um fallback criado por quem conduz a troca cobre a desativação, a reativação e o rollback, e o arquivo 0600 da janela é apagado no `finally`. A autorização do script não mudou: o `--uninstall` continua autorizando sempre que há sudo.
+  - **Cancelar a janela, ou errar a senha nas três tentativas, encerra a operação.** Nenhum spawn seguinte reabre a janela. Na seleção manual, o rollback não roda os spawns elevados: o script autoriza antes de mexer no túnel, então a rota anterior continua ativa, o perfil e as preferências voltam ao que eram e os vigias do túnel voltam a rodar. O arquivo com a última senha recusada é apagado na hora.
+  - **Cada spawn decide pelos próprios sinais.** O `provider_missing` de um spawn anterior da operação não reabre mais a janela num spawn seguinte que falhou por outro motivo. Isso já acontecia na ativação avulsa que prepara as dependências antes de ativar: uma falha comum depois da senha aceita pedia a senha de novo e repetia a ativação.
+  - A bandeja, o Sair e os botões de ativar e desativar continuam com o fallback da própria chamada, uma senha por clique. A troca de rota sem medição (`--refresh-route`) já pedia uma vez e passa a usar o mesmo fallback da operação.
+
+  **Verificado:**
+  - um harness que roda o código real da GUI contra o standalone real, em `dash` e em `bash`. O fallback, o parser de elevação, o `linuxDeactivate`/`linuxActivate`, o `applyProtonRouteResult` e o handler `optimize-proton-route` saem do `main.ts`. O `sudo`, o `ip`, o `wg`, o `flatpak` e afins são stubs num PATH só do sandbox, e nada privilegiado roda. Vezes que a senha foi pedida, da `main` para a correção:
+    - rota manual: 2 → 1;
+    - teste de velocidade: 2 → 1;
+    - rota manual cancelando a janela: 2 → 1, ou 3 → 1 quando a pessoa aceita a segunda;
+    - rota manual com rollback (preflight reprovado depois de desativar): 3 → 1;
+    - ativação falhando depois da senha aceita: 4 → 1 na rota manual e 2 → 1 no teste de velocidade. Sem zerar os sinais por spawn, o fallback compartilhado ainda pediria 3 e 2;
+    - nas chamadas avulsas segue 1, e nenhum arquivo de senha sobra no fim.
+  - `golive-gui/tests/linux-password-operation.test.ts`, novo, e três casos novos em `linux-password-fallback.test.ts`. Contra o `main.ts` da `main`, 8 deles falham com essas contagens.
+  - `npm run typecheck:electron` e `bash -n standalone/golivebypass-standalone.sh`.
+
+  **Não verificado:** a troca de rota numa distro real, com sudo, namespace e Discord de verdade.
+
+  **Lacuna conhecida:** no teste de velocidade com o túnel ativo, o arquivo da janela fica no disco durante a medição, até a reativação terminar.
+
+## [2.0.20-beta-1] - 2026-11-27
+
+### Adicionado
+
+- **API: o relato de uma versão que a Proton recusa (5003) abre a issue com o passo a passo para atualizar.** Desde 19/11, a Proton recusa o helper da GUI e do plugin anteriores à 2.0.17, e o login falha com o código 5003.
+  - **Quem fica preso:** no Windows, da 2.0.10 à 2.0.18, um update já baixado também não é aplicado sozinho. A cada abertura o log diz `update pendente recuperado`, e o **Checar updates** não faz nada enquanto ele está pendente. Foi o caso do #474: a 2.0.13 com a 2.0.18 pendente.
+  - **Por que no corpo da issue:** esses clientes não mostram texto do servidor, só o link da issue criada. O corpo dela é o único lugar onde quem ficou preso lê como sair.
+  - **O aviso:** o `createReport` põe no topo do corpo um aviso curto, separado do relato por uma linha horizontal. Ele começa por "**Esta versão do GoLiveBypass não consegue mais entrar na conta Proton (código 5003).**", e o resto do corpo sai igual.
+  - **GUI no Windows, da 2.0.0 à 2.0.17-beta-4:**
+    1. **Reiniciar para atualizar**, pelo ícone da bandeja;
+    2. se o item não aparecer, ou se ainda faltar versão ao reabrir, **Checar updates**;
+    3. por fim, o download manual em `releases/latest`.
+  - **GUI no Linux:** com **Avisar sobre atualizações** ligado, o AppImage baixa a versão nova e pergunta **Reiniciar agora**. Sem isso, o caminho é baixar o AppImage novo em `releases/latest`.
+  - **Plugin abaixo da 2.0.17:** **Verificar** e **Atualizar**, no cartão de atualizações das configurações, ou o instalador de novo.
+  - **Ficam sem aviso:**
+    - as versões corrigidas;
+    - a 1.x, que era o proxy legado, sem login Proton;
+    - o cliente macOS, porque só a 0.9.0, já corrigida, manda relato;
+    - o standalone e outros valores de `app`;
+    - versão ausente ou fora do formato do updater.
+  - **Log grande:** o aviso entra na conta dos 64 KB do GitHub. O corte do meio do log abre espaço para ele, em vez de a issue ser recusada.
+
+  **Conferido nas tags e nos artefatos publicados:**
+  - a correção (8ff01e3 e 586cb71) está na `v2.0.17` e não está na `v2.0.17-beta-4`;
+  - o `proton-confgen.exe` do zip do plugin manda `linux-vpn@4.17.2` na 2.0.16 e `linux-vpn-gui@6.1.2` na 2.0.17;
+  - os botões citados existem nas versões afetadas: o **Reiniciar para atualizar** da 2.0.5 à 2.0.19, o **Checar updates** da 2.0.10 em diante (só no Windows), e o cartão de atualização do plugin.
+
+  **Verificado:** `go test ./...`, `go vet ./...` e `gofmt -l` em `api/`. Os testes cobrem:
+  - cada origem, em testes de tabela;
+  - o corte do log com o aviso;
+  - o caminho pelo handler, com o dublê do GitHub, conferindo o corpo exato e as labels de sempre.
+
+  **Não verificado:** uma issue real criada com o aviso, e alguém preso numa versão antiga seguindo os passos.
+
+  **Precisa de deploy da API** (`api/deploy/`). As labels, as variáveis de ambiente e os clientes não mudam.
+
+### Corrigido
+
+- **Instalador Windows do plugin no Equibop.**
+  - O instalador não deixa mais o Equibop sem abrir. Ele copiava o `dist\equibop.asar` do Equicord por cima do `resources\app.asar` do Equibop, mas esse arquivo é só o Equicord que o Equibop carrega por dentro: o Equibop perdia o próprio app. Agora o instalador grava o "Equicord Location" do Equibop (`equicordDir` no `%APPDATA%\Equibop\state.json`), apontando para o `dist` do checkout, e ativa o plugin nas configurações do Equicord do Equibop. Quem ficou com o Equibop quebrado pela versão anterior tem o `app.asar` original devolvido na próxima instalação.
+  - O Equibop, o Vesktop e o Legcord abertos são fechados antes da instalação. Antes só o Discord oficial era fechado, e a instalação parava em "Os arquivos do Discord continuam em uso".
+  - `-Mode ClientStatus` e `-Mode RestoreClient` passam a enxergar o Equibop, o Vesktop e o Legcord. Antes os dois só listavam o Discord oficial e respondiam "nenhum cliente encontrado".
+- **Instalador Windows sem acesso à API do GitHub.** Quando a consulta de releases falha (rate limit, proxy ou bloqueio), o canal stable pega a release pelo redirecionamento de `github.com/.../releases/latest`, com o zip e o `.sha256` da mesma tag e a mesma conferência de SHA-256 e manifest. O beta continua dependendo da API. O motivo da falha vai para o `installer.log`, que antes só registrava a mensagem genérica.
+- **Desativar no Linux pede a senha do sudo (#471).** A desativação pela GUI falhava com "Nao consegui remover o namespace 'discord-vpn' (sem privilegio?)" sem abrir a janela de senha. O teardown chamava o sudo com o stderr descartado, e o sinal que faz a GUI pedir a senha sumia junto. Até a 2.0.18 a falha nem aparecia: o uninstall saía com sucesso e o túnel continuava ativo. Agora o script autoriza o sudo antes de fechar o Discord, como na ativação.
+- **Lacuna conhecida:** o instalador Linux continua copiando o `equibop.asar` por cima do Equibop e depende só da API do GitHub. No Linux, um Equibop aberto não trava a instalação.
+
+### Segurança
+
+- **O link do relato só aceita issue do GitHub.** Antes, a GUI confiava sem conferir no endereço que a API de relatos devolvia:
+  - a janela montava o "Ver issue #N no GitHub" pondo o `issue_url` direto no `innerHTML`;
+  - o caminho do `open-bug-report` passava o mesmo campo, ou o `html_url`, para o `shell.openExternal`.
+
+  A janela roda com `nodeIntegration` e sem `contextIsolation`. Uma resposta adulterada viraria código rodando no computador de quem relatou, e o `openExternal` abriria `file:` ou outro protocolo do sistema. O risco prático é baixo, porque o endereço vem do GitHub, pela própria API e por HTTPS, mas a GUI não depende mais disso:
+  - o processo principal só repassa `https://github.com/<dono>/<repo>/issues/<número>`, sem query nem fragmento, e só aceita como número de issue um inteiro positivo;
+  - se o endereço não passar, o relato continua enviado e fica sem link. No caminho do `openExternal`, a GUI cai no formulário do GitHub, como já fazia quando a API não devolvia o link;
+  - a janela monta o link pelo DOM, com `textContent`, e não mais por `innerHTML`.
+
+  **Verificado:**
+  - os testes novos em `golive-gui/tests/issue-url.test.ts` cobrem `javascript:`, `file:`, `ms-msdt:`, `http:`, domínio parecido, aspas e tag no endereço, quebra de linha, query, fragmento, PR no lugar de issue e número inválido;
+  - com o validador aceitando qualquer texto, 18 desses testes falham;
+  - `npm run typecheck:electron` e o `tsc` do renderer passam.
+
+## [2.0.19] - 2026-11-25
+
 ### Adicionado
 
 - **Alerta quando a Proton deixar de aceitar a versão de um helper distribuído.** Em 19/11, a Proton passou a recusar a versão que o `proton-confgen` anunciava (código 5003), e todo login quebrou até sair uma release. O projeto só soube pelos relatos (#437 a #442).
@@ -370,6 +501,58 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
     - API do GitHub fora.
 
   **Não verificado:** um run de verdade no Actions, que só roda depois do merge, na branch padrão. Os `if:` dos passos e o que a Proton responde aos IPs dos runners também só se veem nesse primeiro run.
+
+### Corrigido
+
+- **Plugin no Windows: falha temporária no download do WireSock ganha nova tentativa e mensagem útil (#429, #432).** O plugin baixava o instalador oficial numa tentativa só. Um HTTP 502 passageiro do `wiresock.net` encerrava a ativação com "Download WireSock retornou HTTP 502.", sem sugerir uma nova tentativa. Os relatos #429 e #432 vieram da GUI, mas o plugin tem o mesmo download. Agora o download do plugin (`goLiveBypass/vpn-windows.ts`) faz o que a GUI faz desde a 2.0.19-beta-1 (27637f2):
+  - HTTP 429/502/503/504 e timeout ganham até três tentativas, com espera de 1 s e depois de 2 s. Cada tentativa recomeça pelo endpoint oficial, com os redirecionamentos para o CDN do `wiresock.net` valendo como antes, e cada repetição fica no log como `wiresock.download.retry`;
+  - se as três falharem, a mensagem diz que o site oficial pode estar indisponível e orienta ativar de novo em instantes;
+  - 404, redirecionamento para fora do `wiresock.net` e as outras respostas inválidas falham na hora, sem repetir;
+  - o arquivo parcial é apagado antes da tentativa seguinte. O destino é aberto com `wx`, então um timeout no meio do corpo faria a tentativa seguinte falhar com `EEXIST`. A pasta temporária continua sendo removida no fim.
+
+  O hash fixado e a conferência do instalador não mudam, e nenhum mirror foi adicionado. O standalone, pausado, instala o WireSock pelo winget e não tem esse download; Linux e macOS não usam WireSock.
+
+  **Verificado:**
+  - 7 testes novos em `golive-gui/tests/plugin-wiresock-install.test.ts`, com o `https.get` respondendo por roteiro e a espera injetada: 502 seguido de 200, três 502, 404 e host não autorizado sem repetição, timeout antes da resposta e no meio do corpo, e redirecionamento com nova tentativa. Cada um destes desvios derruba pelo menos um deles: uma tentativa só (o código anterior), sem a remoção do arquivo parcial (`EEXIST`), todo erro tratado como transitório, sem a mensagem nova e espera fixa;
+  - os 30 arquivos de teste da GUI que exercitam o plugin (360 testes) e, no Node 24, as regressões do workflow `plugin-startup-regressions` e as do route probe, que carregam o `vpn-windows.ts` direto;
+  - `tsc --strict` no `vpn-windows.ts`, porque nenhum `tsconfig` do repositório cobre `goLiveBypass/`.
+
+  **Não verificado:** um download real no Windows, com o `wiresock.net` respondendo 502 ou travando de verdade.
+
+- **Instalação no Windows: `app.asar` como pasta não é mais tratado como arquivo em uso (#453, #463).** Em clientes com o layout legado (`app.asar` diretório e `_app.asar` arquivo), a sonda de trava abria o diretório com `[IO.File]::Open`, recebia `Access denied` e cancelava a instalação com o Discord fechado. Agora só arquivos são sondados; o `_app.asar` travado continua detectado.
+- **Linux: status e desinstalação enxergam o namespace mesmo com `/var/run/netns` 0700 (#449).** A identidade `device:inode` do namespace é gravada na ativação e usada para provar o túnel a partir de `/proc`, sem root e sem prompt. O teardown passa a usar uma checagem elevada e falha explicitamente se o namespace sobrar; o uninstall reabre o Discord no host quando ele estava aberto e não imprime sucesso falso.
+- **Windows: falha temporária no download do WireSock agora tem nova tentativa e mensagem útil (#429, #432).** HTTP 429/502/503/504 e timeout são repetidos até três vezes com backoff curto; a mensagem final aponta o site oficial e orienta tentar de novo. O hash fixado e a verificação do instalador continuam os mesmos — nenhum mirror foi adicionado.
+- **Linux: o erro da primeira tentativa de sudo não aparece mais antes da janela de senha (#380).** Com `GOLIVE_SUDO_UI=1`, a primeira execução falha de propósito para abrir o modal; o texto "não foi possível autorizar o sudo (resultado unavailable)" era exibido como falha real. Agora ele só aparece se a janela for cancelada ou a autorização falhar de verdade.
+- **Plugin: erro na recuperação de update interrompido deixa de virar `erro={}` no relato (#414).** A mensagem do erro passa a ser gravada no log, preservando a única pista da falha.
+- **Windows: um update já baixado e conferido é aplicado na abertura do app (#459).** O `update pendente recuperado` era apenas registrado no log e o app seguia na versão antiga, mesmo com o executável novo validado em disco. Com a atualização automática ligada, a abertura agora agenda a troca do portable e reinicia na versão nova; se o helper não puder trocar, o app antigo permanece e a tentativa fica disponível para a próxima abertura. A verificação de identidade, tamanho e SHA-256 continua sendo feita antes da troca.
+
+### Observação
+
+- Relatos sem log, sem versão atual ou com causa dependente de ambiente/reputação de IP (#377, #378, #398, #403, #405, #409, #410, #414, #420, #421, #422, #424, #432, #448, #456, #457) seguem abertos para reteste ou informação do autor. As correções de login Proton 5003 (#437 a #442, #446, #458), injeção legada no Canary (#379) e "checking for updates" (#450) já vieram na 2.0.17 e não foram alteradas aqui.
+
+## [macos-0.9.0] - não lançada
+
+Relato de bug no macOS, igual ao da GUI Windows/Linux.
+
+### Adicionado
+
+- **Reportar bug** (ícone na barra do topo). O relato vai para a mesma API da GUI (`bugs.golivebypass.dev`) e vira issue no GitHub, com o mesmo bloqueio por excesso de envios e a contagem regressiva.
+- **Log persistente** em `~/Library/Logs/GoLiveBypass/gui.log`, no formato da GUI (`[DD/MM/AAAA - HH:MM:SS] [nivel][categoria] ...`), com rotação em 2 MB e ring buffer de 1000 linhas. As mensagens do painel de log e o `console` do processo principal passam a ser gravadas.
+- **Resumo enxuto no topo do relato** (`relato-resumo.ts` da GUI): ações com resultado e duração, ativação, servidor escolhido, erros mostrados na tela agrupados e avisos (o último de cada tipo). As ações da janela (ativar, desativar, reiniciar, restaurar internet, login Proton, celular...) são registradas pelo router de IPC; leituras ficam fora.
+- **Redação em três camadas**, a mesma da GUI: padrões (credenciais, tokens, e-mail, pasta do usuário), ocorrências literais da conta Proton salva e do home, e uma varredura final que bloqueia o envio se algo sobrar. A senha Proton nunca é registrada.
+- Metadados do relato: versão, macOS, arquitetura, locale, fuso, estado do bypass, modo de conexão e de rota, troca automática e Vencord. Nada da saída escolhida.
+
+## [macos-0.8.1] - 2026-11-24
+
+Login Proton de volta no macOS.
+
+### Corrigido
+
+- **Login Proton voltou a funcionar.** Desde 19/11 a Proton recusa a versão que o `proton-confgen` da 0.8.0 anunciava (`linux-vpn@4.17.2`, código 5003), e entrar no Proton Otimizado falhava como se a senha estivesse errada. A 0.8.1 embute o `proton-confgen` atual de `tools/proton-confgen`, que se identifica como o cliente oficial (`linux-vpn-gui@6.1.2`), a mesma correção da 2.0.17.
+- **Versão recusada pela Proton vira mensagem clara.** Se a Proton voltar a recusar a versão, o app diz "A Proton deixou de aceitar esta versão do GoLiveBypass. Atualize o GoLiveBypass para continuar." em vez de "Usuário ou senha incorretos.", e a sessão salva não é apagada. No Usar no celular, essa falha não troca de servidor à toa.
+- **Medição de velocidade** do `proton-confgen` não vira mais `+Inf`.
+
+**Verificado:** 144 testes do `golive-gui-mac` e `go test ./...` do `proton-confgen` passam; o DMG universal embute o `proton-confgen` com `linux-vpn-gui@` e `6.1.2`, sem `4.17.2`; login Proton testado com conta real no app instalado do DMG.
 
 ## [2.0.18] - 2026-11-20
 

@@ -18,46 +18,62 @@ const (
 	// not use the 1.2s ping budget here. The optimized pool retries rejected
 	// handshakes serially because Proton can briefly reject several tunnels
 	// opened with the same freshly registered client key.
-	candidateProbeTimeout  = 6 * time.Second
+	candidateProbeTimeout = 6 * time.Second
+	// A manual selection has no second candidate to fall back on: the user
+	// picked this exact route and a rejection is final, so it gets the wider
+	// budget the GUI, the plugin and the macOS service already allow. The
+	// tunnel only starts on the first packet, so this window has to cover a
+	// cold handshake, DNS and TLS to a distant free server.
+	manualProbeTimeout     = 15 * time.Second
 	discordGatewayEndpoint = "https://discord.com/api/v9/gateway"
 )
 
 // ProbeCandidate performs the lightweight tunnel check used before the
 // bandwidth comparison. It never creates a host interface or a system route.
 func ProbeCandidate(ctx context.Context, privateKey string, server api.LogicalServer) error {
-	return probeCandidate(ctx, privateKey, server, false)
+	return probeCandidate(ctx, privateKey, server, false, candidateProbeTimeout)
 }
 
 // ProbeCandidateForDiscord also rejects routes that cannot reach Discord's
 // gateway API through the same userspace tunnel.
 func ProbeCandidateForDiscord(ctx context.Context, privateKey string, server api.LogicalServer) error {
-	return probeCandidate(ctx, privateKey, server, true)
+	return probeCandidate(ctx, privateKey, server, true, candidateProbeTimeout)
 }
 
-func probeCandidate(ctx context.Context, privateKey string, server api.LogicalServer, requireDiscord bool) error {
+// ProbeManualCandidate probes the exact route the user chose. It is separate
+// from ProbeCandidate so the wider manual budget cannot leak into the
+// automatic finalist triage, which keeps its bounded 6 s check.
+func ProbeManualCandidate(ctx context.Context, privateKey string, server api.LogicalServer) error {
+	return probeCandidate(ctx, privateKey, server, false, manualProbeTimeout)
+}
+
+func probeCandidate(ctx context.Context, privateKey string, server api.LogicalServer, requireDiscord bool, budget time.Duration) error {
 	peer := vpn.GetBestWireGuardPhysicalServer(&server)
 	if peer == nil {
-		return errors.New("servidor sem um peer WireGuard utilizável")
+		return configFailure(errors.New("servidor sem um peer WireGuard utilizável"))
 	}
-	client, closeTunnel, err := tunnelClient(privateKey, *peer)
+	client, closeTunnel, handshook, err := tunnelClient(privateKey, *peer)
 	if err != nil {
-		return err
+		return configFailure(err)
 	}
 	defer closeTunnel()
-	probeCtx, cancel := context.WithTimeout(ctx, candidateProbeTimeout)
+	probeCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	return probeHTTP(probeCtx, client, requireDiscord)
+	return withHandshake(probeHTTP(probeCtx, client, requireDiscord), handshook)
 }
 
 func probeHTTP(ctx context.Context, client *http.Client, requireDiscord bool) error {
 	if _, err := request(ctx, client, http.MethodGet, speedEndpoint+"/__down?bytes=0", nil, 0); err != nil {
-		return err
+		return failureAt(err, stepPreflight)
 	}
 	if !requireDiscord {
 		return nil
 	}
 	if _, err := request(ctx, client, http.MethodGet, discordGatewayEndpoint, nil, -1); err != nil {
-		return errors.New("Discord HTTPS inacessível pelo túnel")
+		// The message stays generic; the class keeps what the request saw.
+		failure := failureAt(err, stepDiscord)
+		failure.err = errors.New("Discord HTTPS inacessível pelo túnel")
+		return failure
 	}
 	return nil
 }
@@ -198,6 +214,10 @@ func filterReachableCandidatesWithConcurrency(ctx context.Context, privateKey st
 				// tested already includes this route's first attempt. Emit the
 				// corrected status without inflating the total counter.
 				emitPreflightProgress(progress, candidates[index].Name, len(candidates), tested, succeeded, nil, elapsedMs)
+			} else if retryErr != nil {
+				// The serial retry may fail for another reason than the
+				// overlapping attempt; publish it, again without counting twice.
+				emitPreflightProgress(progress, candidates[index].Name, len(candidates), tested, succeeded, retryErr, elapsedMs)
 			}
 		}
 	}
@@ -205,7 +225,14 @@ func filterReachableCandidatesWithConcurrency(ctx context.Context, privateKey st
 		return nil, ctx.Err()
 	}
 	if succeeded == 0 {
-		return nil, errors.New("nenhum candidato respondeu pelo túnel na verificação rápida")
+		failures := map[string]int{}
+		for _, err := range errorsByIndex {
+			if err != nil {
+				class, _ := FailureOf(err)
+				failures[class]++
+			}
+		}
+		return nil, withFailureSummary(errors.New("nenhum candidato respondeu pelo túnel na verificação rápida"), failures)
 	}
 
 	selected := make([]api.LogicalServer, 0, min(target, succeeded))
@@ -232,13 +259,16 @@ func emitPreflightProgress(progress ProgressFunc, server string, total, tested, 
 	if err == nil {
 		status = "success"
 	}
+	errorClass, errorStep := FailureOf(err)
 	progress(ProgressEvent{
-		Phase:     "preparing",
-		Total:     total,
-		Tested:    tested,
-		Succeeded: succeeded,
-		Server:    server,
-		ElapsedMs: elapsedMs,
-		Status:    status,
+		Phase:      "preparing",
+		Total:      total,
+		Tested:     tested,
+		Succeeded:  succeeded,
+		Server:     server,
+		ElapsedMs:  elapsedMs,
+		Status:     status,
+		ErrorClass: errorClass,
+		ErrorStep:  errorStep,
 	})
 }

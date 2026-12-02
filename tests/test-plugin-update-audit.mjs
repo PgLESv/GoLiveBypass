@@ -3,13 +3,15 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const nativeSource = readFileSync(new URL("../goLiveBypass/native.ts", import.meta.url), "utf8");
+const manifestVersion = JSON.parse(readFileSync(new URL("../goLiveBypass/manifest.json", import.meta.url), "utf8")).version;
 const channelSource = readFileSync(new URL("../goLiveBypass/update-channel.ts", import.meta.url), "utf8");
 const securitySource = readFileSync(new URL("../goLiveBypass/update-security.ts", import.meta.url), "utf8");
 const workflowSource = readFileSync(new URL("../.github/workflows/build-gui.yml", import.meta.url), "utf8");
 
 test("a versão usada pelo updater acompanha o manifest reescrito no asset", () => {
     const nativeFallback = nativeSource.match(/const PLUGIN_VERSION = "([^"]+)"/)?.[1];
-    assert.equal(nativeFallback, "2.0.18");
+    // Acompanha o manifesto: fixo no teste, ficava parado a cada release.
+    assert.equal(nativeFallback, manifestVersion);
     assert.match(workflowSource, /sed -i .*manifest\.json/);
     assert.doesNotMatch(workflowSource, /native\.ts/);
     assert.match(nativeSource, /function readInstalledPluginVersion\(/);

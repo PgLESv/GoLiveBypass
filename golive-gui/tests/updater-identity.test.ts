@@ -137,6 +137,14 @@ it("restaura e aplica o portable valido apos reiniciar", async () => {
   expect(await controller.applyPendingUpdate()).toBe(true);
   expect(state.spawn).toHaveBeenCalledWith(pending.current, pending.downloaded, expect.any(String));
 });
+it("aplica sozinho o update ja baixado ao abrir com atualizacao ligada (#459)", async () => {
+  const pending = marker();
+  const updater = await import("../electron/updater");
+  updater.setupUpdater(() => null, () => true, () => "beta");
+  // Fork: o helper recebe tambem o caminho versionado do portable novo (troca pos-quit sem EBUSY).
+  expect(state.spawn).toHaveBeenCalledWith(pending.current, pending.downloaded, expect.any(String));
+  expect(state.quit).toHaveBeenCalled();
+});
 it("troca para stable descarta beta restaurada antes de aplicar", async () => {
   marker();
   const updater = await import("../electron/updater");
