@@ -9,7 +9,15 @@
 > **Este repositório é um fork mantido por [PgLESv](https://github.com/PgLESv/GoLiveBypass)**, baseado no projeto original de [bezumiya/GoLiveBypass](https://github.com/bezumiya/GoLiveBypass).
 > O fork possui releases e melhorias independentes, acompanhando o upstream.
 
-Feito por um desenvolvedor brasileiro, o GoLiveBypass **devolve o Go Live e a câmera para usuários brasileiros** no Discord para computador. Na versão 2.0.0, a GUI cria um túnel WireGuard exclusivo para os processos do Discord, sem transformar a conexão inteira do computador em VPN.
+Feito por um desenvolvedor brasileiro, o GoLiveBypass **devolve o Go Live e a câmera para usuários brasileiros**
+no Discord para computador. Na versão 2.0.0, a GUI cria um túnel WireGuard exclusivo para os processos do Discord,
+sem transformar a conexão inteira do computador em VPN. No plugin Vencord para Windows, o **Automatic Stream
+Tunnel (AST)** também automatiza a VPN ao iniciar uma transmissão ou assistir a uma live: ativa a configuração
+salva, aguarda as conexões de mídia ficarem prontas por um segundo e pausa o túnel sem reiniciar o Discord. A live
+continua conectada e a call volta à rede direta, reduzindo a latência.
+
+Durante essa preparação, todo o tráfego do Discord passa pelo túnel, não somente o vídeo. O AST vem ativado por
+padrão e pode ser desligado nas configurações do plugin.
 
 No Windows, o WireSock aplica o túnel via WFP somente a `Discord.exe` e `Update.exe`. No Linux, o Discord é iniciado dentro de um namespace de rede dedicado. Navegadores, jogos e os demais aplicativos continuam usando a rede normal. Os detalhes técnicos ficam [mais abaixo](#como-funciona-na-versão-200).
 
@@ -22,8 +30,9 @@ Você não precisa usar todas as opções. Escolha uma delas:
 | Variante | É para você se... | O que fazer |
 |---|---|---|
 | **[GUI](#-versão-200-interface-gráfica-com-wireguard-por-aplicativo)** | quer ativar e desativar com poucos cliques, sem terminal | baixe o aplicativo para Windows ou Linux |
+| **[Plugin Sunbird (Discord Phoenix)](#plugin-sunbird-para-discord-phoenix)** | usa o **Discord Phoenix** oficial com **Sunbird** (Windows e Linux) | 1 comando no PowerShell ou terminal |
 | **[Standalone](#modo-standalone-só-o-discord-sem-equicord-e-sem-vencord)** | usa o Discord puro e não quer instalar Equicord/Vencord | temporariamente indisponível na 2.0.0 |
-| **[Plugin](#instalação-do-plugin-recomendado-para-equicord-vencord-e-vesktop)** | já usa Equicord, Vencord ou Vesktop | instalador em beta, para Windows e Linux |
+| **[Plugin](#instalação-do-plugin-recomendado-para-equicord-vencord-e-vesktop)** | já usa Equicord, Vencord ou Vesktop; inclui túnel automático para lives no Windows | instalador em beta, para Windows e Linux |
 
 > **Regra rápida:** GUI para simplicidade, standalone para Discord sem mods, plugin para quem já usa um mod.
 
@@ -144,6 +153,7 @@ paralelos e Flatpak; Equicord/Vencord é preservado e não impede o túnel por n
 
 **Quero instalar agora**
 - [**GUI (Windows e Linux)**](#escolha-sua-variante) — 1 clique para ativar/desativar, sem terminal
+- [**Plugin Sunbird (Discord Phoenix)**](#plugin-sunbird-para-discord-phoenix) — instalação em 1 comando para o Discord Phoenix oficial (Windows e Linux)
 - [**Standalone**](#modo-standalone-só-o-discord-sem-equicord-e-sem-vencord) — Discord puro, sem Equicord/Vencord
 - [**Plugin**](#instalação-do-plugin-recomendado-para-equicord-vencord-e-vesktop) — para Equicord, Vencord e Vesktop
 - [Interface Gráfica 2.0.0](#-versão-200-interface-gráfica-com-wireguard-por-aplicativo) — detalhes da GUI
@@ -173,6 +183,40 @@ paralelos e Flatpak; Equicord/Vencord é preservado e não impede o túnel por n
 
 ---
 
+## Plugin Sunbird (para Discord Phoenix)
+
+> O plugin **GoLiveBypass Sunbird** funciona direto no cliente nativo **Discord Phoenix** via [Sunbird](https://sunbird.tools) (Windows x64 e Linux x64), sem Equicord/Vencord e sem modificar arquivos do Discord.
+
+Ele embute seu próprio motor WireGuard/WireSock isolado por aplicativo, traz **janelas nativas** (GTK3 + Cairo no Linux e WinForms no Windows) para login Proton, seleção manual com bandeira/ping/carga e acompanhamento ao vivo da triagem de velocidade, troca automaticamente rotas bloqueadas pelo Cloudflare (`403/40333`) e possui auto-update com verificação SHA-256 e canais **Estável** / **Beta**.
+
+### Como instalar em 1 comando
+
+Os instaladores abaixo baixam a última release do Sunbird publicada no GitHub com conferência **SHA-256**, pré-instalam a biblioteca nativa (`.dll`/`.so`) e o helper `proton-confgen`, e configuram o Sunbird automaticamente.
+
+**Windows** (PowerShell, sem precisar de Administrador):
+
+```powershell
+irm https://raw.githubusercontent.com/bezumiya/GoLiveBypass/main/installer/install-sunbird.ps1 -OutFile $env:TEMP\glb-sunbird.ps1; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\glb-sunbird.ps1"
+```
+
+*(Se o **WireSock** não estiver instalado no Windows, o próprio instalador oferece instalar via `winget`.)*
+
+**Linux** (qualquer terminal):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/bezumiya/GoLiveBypass/main/installer/install-sunbird.sh -o /tmp/glb-sunbird.sh && sh /tmp/glb-sunbird.sh && rm -f /tmp/glb-sunbird.sh
+```
+
+### Ao abrir o Discord Phoenix
+
+1. Se aparecer o pedido de permissão **`Native code`**, clique em **Aceitar** (ou **Reload**).
+2. Faça login na **Proton VPN** na janela nativa que abrir (conta gratuita ou paga).
+3. Inicie ou assista uma live normalmente — o túnel ativa sozinho (**AST**), ou controle pelo botão na conta e por `/golive`.
+
+Guia completo e lista de comandos (`/golive on`, `/golive off`, `/golive routes`, `/golive update`, `/golive report`): [`goLiveBypass-sunbird/COMO-INSTALAR.md`](goLiveBypass-sunbird/COMO-INSTALAR.md).
+
+---
+
 ## Instalação do plugin (recomendado para Equicord, Vencord e Vesktop)
 
 > A VPN do plugin está em beta para Windows x64 e Linux x64, e os instaladores automáticos
@@ -187,6 +231,10 @@ paralelos e Flatpak; Equicord/Vencord é preservado e não impede o túnel por n
 O pacote do plugin contém o código do renderer, o controlador WireGuard/WireSock, a integração
 Proton e o `proton-confgen.exe` x64 nos releases. Ele não usa a GUI Electron, não modifica o
 `app.asar` e não lê o estado de rede do standalone.
+
+O AST está implementado e foi validado em uso real com Vencord no Windows x64. O Equicord
+compartilha o código, mas ainda não foi validado em uso real; AST não está implementado para
+Vesktop, Linux, GUI ou standalone.
 
 ### Um comando só
 
@@ -958,7 +1006,14 @@ aparecem medindo, não lendo.
 
 **GoLiveBypass** is an **Equicord/Vencord** plugin, made by a Brazilian developer, that **restores Go Live and camera for Brazilian Discord users**. Its first migrated transport targets Windows x64: the main process brings up an isolated WireGuard/WireSock profile whose `AllowedApps` contains only the current Discord executable, its updater and an optional route-probe helper. Browsers, games and other processes remain on the normal network. The plugin does not use the legacy SOCKS/PAC/Tor transport.
 
-It was written after Brazil's data protection authority (ANPD) [ordered Discord to suspend live streaming (Go Live) in Brazil](https://www.gov.br/anpd/pt-br/assuntos/noticias/em-medida-preventiva-anpd-determina-que-discord-suspenda-transmissoes-ao-vivo-no-brasil) in August 2026, shortly after the country blocked X (Twitter). The tunnel starts and stops with the plugin and the Discord process is restarted automatically so the whole session uses the selected profile. If service ownership or network restoration cannot be confirmed, the plugin reports a recovery state instead of taking over another WireSock instance. Bypassing the restriction may violate Discord's ToS.
+The Windows Vencord plugin also includes **Automatic Stream Tunnel (AST)**: it starts the saved VPN before streaming
+or watching a stream, then pauses the tunnel after the media connections are ready for one second. The stream stays
+connected while Discord returns to the direct network. During preparation, the tunnel covers all Discord traffic,
+not only video. AST is enabled by default and can be turned off in plugin settings. It has been validated with
+Vencord on Windows x64; Equicord shares the code but is not yet validated, and AST is not implemented for Vesktop,
+Linux, the GUI or standalone.
+
+It was written after Brazil's data protection authority (ANPD) [ordered Discord to suspend live streaming (Go Live) in Brazil](https://www.gov.br/anpd/pt-br/assuntos/noticias/em-medida-preventiva-anpd-determina-que-discord-suspenda-transmissoes-ao-vivo-no-brasil) in August 2026, shortly after the country blocked X (Twitter). The Windows plugin can activate its tunnel for a full Discord session; with AST enabled, it starts the saved VPN before a stream and pauses it after the media connections are ready, without restarting Discord. If service ownership or network restoration cannot be confirmed, the plugin reports a recovery state instead of taking over another WireSock instance. Bypassing the restriction may violate Discord's ToS.
 
 - Desktop Discord with Equicord or Vencord injected; the migrated VPN is Windows x64 only. The renderer patch may load in other Electron hosts, but Vesktop and non-Windows VPN behavior are not validated by this migration.
 - Dependencies: Git, Node.js 22+, pnpm 11 (via `corepack enable`), and a desktop Discord client. The release package includes `proton-confgen.exe`; WireSock is installed on demand with a pinned official hash.

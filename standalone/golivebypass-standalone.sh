@@ -1986,9 +1986,14 @@ discord_emit_dir() {
     elif [ -e "$resources/_app.asar" ]; then
         target="$resources/_app.asar"
     elif [ "$require_asar" -eq 0 ] && [ -d "$resources" ]; then
-        # Cliente nativo sem asar (ver FLATPAK_TUNEL_IDS): o proprio diretorio de
-        # deploy e a chave de dedupe; ele nunca recebe injecao.
-        target="$resources"
+        # Cliente nativo sem asar (ver FLATPAK_TUNEL_IDS e binarios nativos):
+        # quando ha binario com o nome do flavour na pasta (ex.: ~/.local/bin/rustcord e
+        # ~/.local/bin/discord-phoenix), deduplica pelo binario e nao pela pasta compartilhada.
+        if [ -n "$flav" ] && [ -e "$resources/$flav" ]; then
+            target="$resources/$flav"
+        else
+            target="$resources"
+        fi
     else
         return 1
     fi
@@ -2317,7 +2322,30 @@ discord_dirs() {
 
     discord_nix_dirs
 
-    warn "trace: varridas 7 blocos de raizes, achei $count Discord(s)"
+    # Clientes nativos instalados fora de Flatpak (ex.: RustCord, Discord Phoenix):
+    # sem Electron e sem app.asar, apenas o tunel por processo/namespace.
+    detect="nativo"
+    local rc_recorded="" nat_flav="" nat_bin=""
+    if [ -r "${XDG_DATA_HOME:-$_USER_HOME/.local/share}/rustcord/install-path" ]; then
+        IFS= read -r rc_recorded < "${XDG_DATA_HOME:-$_USER_HOME/.local/share}/rustcord/install-path" || true
+    fi
+    for nat_flav in rustcord discord-phoenix; do
+        for nat_bin in \
+            "$([ "$nat_flav" = "rustcord" ] && printf '%s' "$rc_recorded" || true)" \
+            "${XDG_BIN_HOME:-$_USER_HOME/.local/bin}/$nat_flav" \
+            "$_USER_HOME/.local/bin/$nat_flav" \
+            "/usr/bin/$nat_flav" \
+            "/usr/local/bin/$nat_flav" \
+            "$(command -v "$nat_flav" 2>/dev/null || true)"; do
+            [ -n "$nat_bin" ] && [ -f "$nat_bin" ] && [ -x "$nat_bin" ] || continue
+            if discord_emit_dir "$(dirname "$nat_bin")" "$nat_flav" "$detect" "" 0; then
+                count=$((count + 1))
+            fi
+            break
+        done
+    done
+
+    warn "trace: varridas 8 blocos de raizes, achei $count Discord(s)"
     return 0
 }
 
@@ -2943,6 +2971,8 @@ discord_running() {
     pgrep -x discord >/dev/null 2>&1 && return 0
     pgrep -x discord-canary >/dev/null 2>&1 && return 0
     pgrep -x discordptb >/dev/null 2>&1 && return 0
+    pgrep -x rustcord >/dev/null 2>&1 && return 0
+    pgrep -x discord-phoenix >/dev/null 2>&1 && return 0
 
     # Clientes oficiais e paralelos podem usar um Electron generico, cujo nome nao identifica
     # o app. A raiz da instalacao comparada com /proc/PID/exe evita confundir
@@ -3134,6 +3164,9 @@ running_flav() {
             pgrep -x Discord >/dev/null 2>&1 || pgrep -x discord >/dev/null 2>&1 \
                 || pgrep -x discordptb >/dev/null 2>&1 || pgrep -x discord-canary >/dev/null 2>&1
             ;;
+        rustcord|discord-phoenix)
+            pgrep -x "$flav" >/dev/null 2>&1
+            ;;
         *) return 1 ;;
     esac
 }
@@ -3199,6 +3232,10 @@ discord_pid_flav() {
                 pid="$(pgrep -x "$pattern" 2>/dev/null | head -n1 || true)"
                 [ -n "$pid" ] && { printf '%s\n' "$pid"; return 0; }
             done
+            ;;
+        rustcord|discord-phoenix)
+            pid="$(pgrep -x "$flav" 2>/dev/null | head -n1 || true)"
+            [ -n "$pid" ] && { printf '%s\n' "$pid"; return 0; }
             ;;
     esac
     return 1
@@ -3304,6 +3341,8 @@ stop_discord() {
     pkill -x discord 2>/dev/null || true
     pkill -x discord-canary 2>/dev/null || true
     pkill -x discordptb 2>/dev/null || true
+    pkill -x rustcord 2>/dev/null || true
+    pkill -x discord-phoenix 2>/dev/null || true
     if have systemctl; then
         systemctl stop 'discord-vpn-*' 2>/dev/null || true
     fi
@@ -3338,6 +3377,8 @@ stop_discord() {
     pkill -9 -x discord 2>/dev/null || true
     pkill -9 -x discord-canary 2>/dev/null || true
     pkill -9 -x discordptb 2>/dev/null || true
+    pkill -9 -x rustcord 2>/dev/null || true
+    pkill -9 -x discord-phoenix 2>/dev/null || true
     kill_parallel_by_path -9
     manual_pid="$(manual_pid_for_target 2>/dev/null || true)"
     if [ -n "$manual_pid" ]; then
@@ -3679,6 +3720,231 @@ ensure_wireguard_conf() {
     fi
 }
 
+# Diretorio canonico onde os perfis AppArmor/SELinux do `wg` normalmente permitem leitura.
+_WG_SETCONF_ETC_DIR="/etc/wireguard"
+
+# Aplica configuracao WireGuard (sem Address/DNS) em uma unica chamada elevada.
+# Sob AppArmor em modo enforce para `wg`, ler /tmp/tmp.* (dono = usuario) falha com
+# "fopen: Permission denied". Ja como root, tenta em ordem:
+#   1. Arquivo 0600 root-owned em /etc/wireguard/golive-<token>.conf (O_EXCL via set -C,
+#      diretorio real nao-symlink, removido imediatamente e tambem no trap).
+#   2. Pipe anonimo via /dev/stdin (caso /etc/wireguard falte, seja read-only/symlink ou negado).
+#   3. Caminho temporario original (ultimo recurso para politicas incomuns).
+# Erros reais de sintaxe ou interface abortam na hora sem mascaramento.
+wg_setconf_apply() {
+    local iface="$1" src="$2" netns="${3:-}" wg_bin ip_bin sh_bin script
+    case "$iface" in
+        ""|-*|*[!A-Za-z0-9_.:-]*)
+            printf '%s\n' "Nome de interface WireGuard invalido: $iface" >&2
+            return 1
+            ;;
+    esac
+    if [ "${#iface}" -gt 15 ]; then
+        printf '%s\n' "Nome de interface WireGuard excede 15 caracteres: $iface" >&2
+        return 1
+    fi
+    if [ -n "$netns" ]; then
+        case "$netns" in
+            -*|*[!A-Za-z0-9_.:-]*)
+                printf '%s\n' "Nome de namespace WireGuard invalido: $netns" >&2
+                return 1
+                ;;
+        esac
+    fi
+    if [ ! -f "$src" ] || [ -L "$src" ]; then
+        printf '%s\n' "Arquivo temporario WireGuard invalido ou symlink." >&2
+        return 1
+    fi
+
+    wg_bin="${WG_BINARY:-wg}"
+    ip_bin="${IP_BINARY:-ip}"
+    sh_bin="${SH_BINARY:-sh}"
+    script='set -u
+wg_bin="$1"
+ip_bin="$2"
+iface="$3"
+src="$4"
+netns="$5"
+etc_dir="$6"
+etc_tmp=""
+err_file=""
+cleanup_wg_tmp() {
+    if [ -n "$etc_tmp" ]; then
+        rm -f -- "$etc_tmp" 2>/dev/null || true
+        etc_tmp=""
+    fi
+}
+cleanup_all() {
+    cleanup_wg_tmp
+    if [ -n "$err_file" ]; then
+        rm -f -- "$err_file" 2>/dev/null || true
+        err_file=""
+    fi
+}
+trap cleanup_all 0
+trap '\''cleanup_all; exit 129'\'' HUP
+trap '\''cleanup_all; exit 130'\'' INT
+trap '\''cleanup_all; exit 143'\'' TERM
+if [ ! -f "$src" ] || [ -L "$src" ]; then
+    printf "%s\n" "Arquivo temporario WireGuard invalido ou symlink." >&2
+    exit 1
+fi
+conf_data="$(cat -- "$src")" || {
+    printf "%s\n" "Nao consegui ler a configuracao temporaria do WireGuard." >&2
+    exit 1
+}
+if [ -z "$conf_data" ]; then
+    printf "%s\n" "Configuracao temporaria do WireGuard vazia." >&2
+    exit 1
+fi
+err_file="$(mktemp 2>/dev/null || true)"
+last_rc=1
+last_err=""
+last_target=""
+open_denied=0
+redact_err() {
+    printf "%s\n" "$1" | sed -e '\''s/\([Pp][Rr][Ii][Vv][Aa][Tt][Ee][Kk][Ee][Yy][[:space:]]*=[[:space:]]*\).*/\1[REDACTED]/g'\'' -e '\''s/\([Pp][Rr][Ee][Ss][Hh][Aa][Rr][Ee][Dd][Kk][Ee][Yy][[:space:]]*=[[:space:]]*\).*/\1[REDACTED]/g'\''
+}
+read_err() {
+    if [ -n "$err_file" ] && [ -f "$err_file" ]; then
+        cat -- "$err_file" 2>/dev/null || true
+    fi
+}
+is_open_error() {
+    msg="$1"
+    target="$2"
+    case "$msg" in
+        *"Unable to modify interface"*) return 1 ;;
+        *"fopen:"*|*"Permission denied"*|*"Operation not permitted"*) return 0 ;;
+    esac
+    if [ -n "$target" ]; then
+        case "$msg" in
+            *"$target"*": No such file or directory"*) return 0 ;;
+        esac
+    fi
+    return 1
+}
+try_file() {
+    target="$1"
+    last_target="$target"
+    if [ -n "$err_file" ]; then
+        : > "$err_file"
+        if [ -n "$netns" ]; then
+            "$ip_bin" netns exec "$netns" "$wg_bin" setconf "$iface" "$target" 2>"$err_file"
+        else
+            "$wg_bin" setconf "$iface" "$target" 2>"$err_file"
+        fi
+        last_rc=$?
+        last_err="$(read_err)"
+    else
+        if [ -n "$netns" ]; then
+            "$ip_bin" netns exec "$netns" "$wg_bin" setconf "$iface" "$target"
+        else
+            "$wg_bin" setconf "$iface" "$target"
+        fi
+        last_rc=$?
+        last_err=""
+    fi
+    return "$last_rc"
+}
+try_stdin() {
+    last_target="/dev/stdin"
+    if [ -n "$err_file" ]; then
+        : > "$err_file"
+        if [ -n "$netns" ]; then
+            printf "%s\n" "$conf_data" | "$ip_bin" netns exec "$netns" "$wg_bin" setconf "$iface" /dev/stdin 2>"$err_file"
+        else
+            printf "%s\n" "$conf_data" | "$wg_bin" setconf "$iface" /dev/stdin 2>"$err_file"
+        fi
+        last_rc=$?
+        last_err="$(read_err)"
+    else
+        if [ -n "$netns" ]; then
+            printf "%s\n" "$conf_data" | "$ip_bin" netns exec "$netns" "$wg_bin" setconf "$iface" /dev/stdin
+        else
+            printf "%s\n" "$conf_data" | "$wg_bin" setconf "$iface" /dev/stdin
+        fi
+        last_rc=$?
+        last_err=""
+    fi
+    return "$last_rc"
+}
+tried=0
+should_fallback=1
+if [ -n "$etc_dir" ] && [ -d "$etc_dir" ] && [ ! -L "$etc_dir" ]; then
+    old_umask="$(umask)"
+    umask 077
+    set -C
+    i=0
+    while [ "$i" -lt 8 ]; do
+        tok=""
+        if [ -r /proc/sys/kernel/random/uuid ]; then
+            tok="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || true)"
+        fi
+        if [ -z "$tok" ]; then
+            tok="$$-${i}-$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d " \n" || true)"
+        fi
+        tok="$(printf "%s" "$tok" | tr -cd "A-Za-z0-9-")"
+        [ -n "$tok" ] || tok="$$-${i}"
+        cand="$etc_dir/golive-${tok}.conf"
+        if (printf "%s\n" "$conf_data" > "$cand") 2>/dev/null; then
+            etc_tmp="$cand"
+            break
+        fi
+        i=$((i + 1))
+    done
+    set +C
+    umask "$old_umask"
+    if [ -n "$etc_tmp" ] && [ -f "$etc_tmp" ] && [ ! -L "$etc_tmp" ]; then
+        tried=1
+        if try_file "$etc_tmp"; then
+            cleanup_wg_tmp
+            exit 0
+        fi
+        cleanup_wg_tmp
+        if is_open_error "$last_err" "$cand"; then
+            open_denied=1
+        elif [ -n "$err_file" ]; then
+            should_fallback=0
+        fi
+    fi
+fi
+if [ "$should_fallback" -eq 1 ]; then
+    tried=1
+    if try_stdin; then
+        exit 0
+    fi
+    if is_open_error "$last_err" "/dev/stdin"; then
+        open_denied=1
+    elif [ -n "$err_file" ]; then
+        open_denied=0
+        should_fallback=0
+    else
+        open_denied=0
+    fi
+fi
+if [ "$should_fallback" -eq 1 ]; then
+    tried=1
+    if try_file "$src"; then
+        exit 0
+    fi
+    if is_open_error "$last_err" "$src"; then
+        open_denied=1
+    else
+        open_denied=0
+    fi
+fi
+if [ -n "$last_err" ]; then
+    redact_err "$last_err" >&2
+fi
+if [ "$open_denied" -eq 1 ]; then
+    printf "%s\n" "Dica AppArmor: o utilitario wg pode estar em modo enforce bloqueando a leitura da configuracao. Verifique dmesg/journalctl e, se confirmar negacao no perfil do wg, libere /etc/wireguard/golive-*.conf r, ou /tmp/tmp.* r, em /etc/apparmor.d/local/wg e recarregue o perfil." >&2
+fi
+[ "$tried" -eq 1 ] || printf "%s\n" "Nao foi possivel aplicar a configuracao WireGuard." >&2
+exit "${last_rc:-1}"'
+    elevate "$sh_bin" -c "$script" _ "$wg_bin" "$ip_bin" "$iface" "$src" "$netns" "$_WG_SETCONF_ETC_DIR"
+}
+
 setup_wireguard_netns() {
     have ip || fail "Comando 'ip' nao encontrado no sistema."
     have wg || fail "Comando 'wg' (wireguard-tools) nao encontrado. Instale com seu gerenciador de pacotes."
@@ -3720,7 +3986,7 @@ setup_wireguard_netns() {
 
     if [ "$device_mode" = "kernel" ]; then
         elevate ip link add dev "$WG_IF" type wireguard
-        elevate wg setconf "$WG_IF" "$tmp_conf"
+        wg_setconf_apply "$WG_IF" "$tmp_conf"
         rm -f "$tmp_conf"
         WIREGUARD_TMP_CONF=""
 
@@ -3733,7 +3999,7 @@ setup_wireguard_netns() {
             WIREGUARD_TMP_CONF=""
             fail "Nao consegui iniciar o WireGuard de usuario no namespace '$NETNS_NAME'."
         fi
-        elevate ip netns exec "$NETNS_NAME" wg setconf "$WG_IF" "$tmp_conf"
+        wg_setconf_apply "$WG_IF" "$tmp_conf" "$NETNS_NAME"
         rm -f "$tmp_conf"
         WIREGUARD_TMP_CONF=""
     fi
@@ -3788,7 +4054,7 @@ refresh_wireguard_route() {
         rm -f "$tmp_conf"
         fail "Nao consegui ler o perfil WireGuard selecionado."
     fi
-    if ! elevate ip netns exec "$NETNS_NAME" wg setconf "$WG_IF" "$tmp_conf"; then
+    if ! wg_setconf_apply "$WG_IF" "$tmp_conf" "$NETNS_NAME"; then
         rm -f "$tmp_conf"
         fail "Nao consegui reaplicar a nova rota WireGuard."
     fi
@@ -3936,7 +4202,10 @@ target_can_launch() {
         return 0
     fi
     case "$flav" in
-        equibop|vesktop|legcord)
+        equibop|vesktop|legcord|rustcord|discord-phoenix)
+            if [ -n "$resources" ] && [ -x "$resources/$flav" ]; then
+                return 0
+            fi
             have "$flav" && return 0
             ;;
     esac
@@ -3970,6 +4239,18 @@ select_launch_target() {
     if [ -n "$manual" ]; then
         printf '%s\n' "$manual" | head -1
         return 0
+    fi
+
+    if [ -n "${GOLIVE_PREFERRED_CLIENT:-}" ] && [ "${GOLIVE_PREFERRED_CLIENT}" != "auto" ]; then
+        while IFS='|' read -r resources flav detect id; do
+            [ -n "$resources" ] || continue
+            if [ "$flav" = "${GOLIVE_PREFERRED_CLIENT}" ]; then
+                printf '%s\n' "$resources|$flav|$detect|$id"
+                return 0
+            fi
+        done <<EOF
+$found
+EOF
     fi
 
     while IFS='|' read -r resources flav detect id; do
@@ -4069,8 +4350,12 @@ start_discord() {
     elif [ -n "$linha" ]; then
         flav="$(printf '%s' "$linha" | cut -d'|' -f2)"
         case "$flav" in
-            equibop|vesktop|legcord)
-                if have "$flav"; then target_cmd="$flav"; fi
+            equibop|vesktop|legcord|rustcord|discord-phoenix)
+                if [ -n "$resources" ] && [ -x "$resources/$flav" ]; then
+                    target_cmd="$resources/$flav"
+                elif have "$flav"; then
+                    target_cmd="$flav"
+                fi
                 ;;
         esac
     fi
@@ -4321,6 +4606,8 @@ rotulo_flavour() {
         vesktop)       printf 'Vesktop' ;;
         equibop)       printf 'Equibop' ;;
         legcord)       printf 'Legcord' ;;
+        rustcord)      printf 'RustCord' ;;
+        discord-phoenix) printf 'Discord Phoenix' ;;
         *)             printf '%s' "$1" ;;
     esac
 }
@@ -4646,6 +4933,7 @@ while IFS='|' read -r resources flav detect id; do
     printf '  %s (%s): %s\n' "$resources" "$flav" "$state" >&2
     case "$detect" in
         flatpak-nativo) printf '  %sCliente nativo de flatpak: apenas o tunel, sem injecao de app.asar.%s\n' "$C_DIM" "$C_OFF" >&2 ;;
+        nativo)         printf '  %sCliente nativo: apenas o tunel, sem injecao de app.asar.%s\n' "$C_DIM" "$C_OFF" >&2 ;;
     esac
 
     if [ "$state" = "outromod" ]; then

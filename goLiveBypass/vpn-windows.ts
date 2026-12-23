@@ -21,7 +21,7 @@ import {
     type WireGuardConfigValidation,
 } from "./vpn-types";
 import { parseWireSockSnapshot, type WireSockSnapshot } from "./vpn-snapshot";
-import { runWireSockSnapshotOutsideMainThread } from "./vpn-snapshot-worker";
+import { runWireSockCommandOutsideMainThread, runWireSockSnapshotOutsideMainThread, type WireSockCommandFailure, type WireSockSnapshotRun } from "./vpn-snapshot-worker";
 
 // 3.8.2.1 corrige o checksum TCP de fragmentos IPv4 recebidos (wiresock/WireSockUI#168);
 // também é o mínimo aceito, então uma instalação anterior é trocada pelo instalador fixado.
@@ -31,6 +31,16 @@ const WIRESOCK_INSTALLER_SHA256 = "3fa1ca6e595ff64ee638ccda8c14c8c5c6b65099130c4
 const WIRESOCK_DRIVER_NAMES = ["ndiswgc", "ndiswg", "NDISRD"] as const;
 const WIRESOCK_EXECUTABLE = "wiresock-client.exe";
 const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+
+/**
+ * Perfil que o serviço WireSock lê ao iniciar. Fica fora do perfil do usuário porque o
+ * serviço roda como SYSTEM: quem pode escrever no arquivo pode trocar a rota do computador
+ * ou executar PostUp como SYSTEM. A pasta é criada com ACL restrita pelo script elevado.
+ */
+export function streamTunnelServiceConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+    const programData = env.ProgramData || env.PROGRAMDATA || "C:\\ProgramData";
+    return path.win32.join(programData, "GoLiveBypass", "wiresock-discord.conf");
+}
 
 export type WireSockLogger = (level: "info" | "warn" | "error", message: string, data?: Record<string, unknown>) => void;
 
@@ -54,6 +64,15 @@ export interface WireSockInspection {
     managedServices: string[];
     /** PIDs ativos cuja config aponta para o GoLiveBypass (plugin ou GUI). */
     managedProcessIds: number[];
+    /**
+     * Serviços e PIDs ativos com o perfil do plugin numa leitura confiável que não é só dele, a
+     * `managed` ou a `mixed`: o WireSock do plugin ligado ao lado de outro. Nas outras leituras
+     * ficam vazios ou ausentes.
+     */
+    ownServices?: string[];
+    ownProcessIds?: number[];
+    /** Perfil do plugin lido do serviço ativo; permite detectar instalações antigas. */
+    configPath?: string;
 }
 
 /**
@@ -80,6 +99,7 @@ export interface WireSockStartResult {
     executable: string;
     configPath: string;
     allowedApps: string;
+    serviceReused?: boolean;
 }
 
 export interface WindowsNetworkDiagnostic {
@@ -89,17 +109,36 @@ export interface WindowsNetworkDiagnostic {
     detail: string;
 }
 
+/**
+ * O Node abre a mensagem de um comando que falhou com "Command failed: <arquivo> <argumentos>".
+ * Os scripts do WireSock levam caminhos do perfil do usuário (C:\Users\<nome>), inclusive em
+ * base64 no -EncodedCommand, onde o log e o relato de bug não conseguem ocultá-los. Fica só o
+ * executável; o que vem depois da linha do comando (stderr) continua. Com o comando conhecido, o
+ * eco sai inteiro mesmo quando um argumento é um script de várias linhas.
+ */
+function withoutCommandEcho(message: string, file?: string, args?: readonly string[]): string {
+    if (file !== undefined && args !== undefined) {
+        const echo = `Command failed: ${[file, ...args].join(" ")}`;
+        if (message.startsWith(echo)) return `Command failed: ${file}${message.slice(echo.length)}`;
+    }
+    return message.replace(/(Command failed: \S+)[^\r\n]*/g, "$1");
+}
+
 function logError(error: unknown): string {
     const value = error as { stderr?: unknown; stdout?: unknown; message?: unknown; code?: unknown } | null;
-    return safeDiagnosticDetail(value?.stderr || value?.stdout || value?.message || error, 500);
+    const detail = value?.stderr || value?.stdout || value?.message || error;
+    return safeDiagnosticDetail(withoutCommandEcho(String(detail instanceof Error ? detail.message : detail ?? "")), 500);
 }
 
 function isWindows(): boolean {
     return process.platform === "win32";
 }
 
+// O PowerShell fecha o texto entre aspas simples também nas aspas tipográficas ‘ ’ ‚ ‛ (U+2018 a
+// U+201B) e lê qualquer uma delas dobrada como um caractere só. Dobrar só a ' deixava um caminho
+// com ’ no nome do usuário quebrar o script.
 function quotePowerShell(value: string): string {
-    return `'${value.replace(/'/g, "''")}'`;
+    return `'${value.replace(/['\u2018-\u201B]/g, "$&$&")}'`;
 }
 
 function normalizedPath(value: string): string {
@@ -235,10 +274,12 @@ function serviceCommand(name: string): string | null {
 // A checagem de slot e a limpeza seguem com os helpers baratos (sc.exe).
 function wireSockSnapshotScript(names: readonly string[]): string {
     const list = names.map(name => quotePowerShell(name)).join(",");
+    const filter = names.map(name => `Name='${name.replace(/'/g, "''")}'`).join(" OR ");
     return `$names=@(${list})
+$rows=@(Get-CimInstance Win32_Service -Filter ${quotePowerShell(filter)} -ErrorAction Stop)
 $svc=@()
 foreach($n in $names){
-  $s=Get-CimInstance Win32_Service -Filter "Name='$n'" -ErrorAction SilentlyContinue
+  $s=$rows | Where-Object { $_.Name -eq $n } | Select-Object -First 1
   if($s){ $svc += [PSCustomObject]@{ name=$s.Name; state=$s.State; command=$s.PathName; processId=[int]$s.ProcessId } }
   else { $svc += [PSCustomObject]@{ name=$n; state='Missing'; command=$null; processId=0 } }
 }
@@ -259,39 +300,24 @@ function readWireSockSnapshot(names: readonly string[]): WireSockSnapshot | null
     }
 }
 
-function readWireSockSnapshotInProcessAsync(script: string, names: readonly string[]): Promise<WireSockSnapshot | null> {
-    const { promise, resolve } = Promise.withResolvers<WireSockSnapshot | null>();
+/**
+ * A leitura do status dentro do processo, quando a worker não a roda ou foi encerrada pelo vigia.
+ * Vai pelo mesmo caminho dos comandos, com a entrada fechada e o prazo de reserva: um PowerShell que
+ * nem o timeout encerra não segura a fila do controlador, e a leitura volta desconhecida.
+ */
+async function readWireSockSnapshotInProcessAsync(script: string, names: readonly string[], timeoutMs = 8000): Promise<WireSockSnapshot | null> {
+    const run = await runWindowsCommandInProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], timeoutMs);
+    if (!run.ran || run.error || !run.stdout) return null;
     try {
-        execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-            encoding: "utf8", windowsHide: true, timeout: 8000,
-        }, (error, stdout) => {
-            if (error || !stdout) {
-                resolve(null);
-                return;
-            }
-            try {
-                const output = String(stdout).trim();
-                resolve(output ? parseWireSockSnapshot(output, names) : null);
-            } catch {
-                resolve(null);
-            }
-        });
+        return parseWireSockSnapshot(run.stdout, names);
     } catch {
-        resolve(null);
+        return null;
     }
-    return promise;
 }
-function assertPluginServiceSlot(configPath: string): void {
-    const name = VPN_SERVICE_NAMES[0];
-    if (!serviceExists(name)) return;
-    // Um registro parado não controla tráfego e pode ser retargeteado pelo
-    // script de inicialização abaixo; o bloqueio continua valendo para um
-    // serviço realmente ativo fora do perfil do plugin.
-    const running = serviceRunning(name);
-    if (running === null) throw new Error("Não foi possível confirmar o estado do serviço WireSock; operação interrompida por segurança.");
-    if (!running) return;
-    const command = serviceCommand(name);
-    if (!command || !configArgumentEquals(command, configPath))
+async function assertPluginServiceSlot(configPath: string): Promise<void> {
+    const inspection = await inspectWireSockAsync(configPath);
+    if (!inspection.reliable) throw new Error("Não foi possível confirmar o estado do serviço WireSock; operação interrompida por segurança.");
+    if (inspection.active && !inspection.owned)
         throw new Error("O serviço WireSock já está registrado com outro perfil (possivelmente pela GUI ou por outro plugin). Desative-o antes de usar a VPN do plugin.");
 }
 
@@ -369,9 +395,11 @@ export function inspectWireSock(configPath?: string, guiConfigPath?: string, sna
         if (!argument || !guiConfigPath) return false;
         return argument === normalizedPath(guiConfigPath) || (guiPoolPrefix !== null && argument.startsWith(guiPoolPrefix));
     };
+    const pluginConfigPath = normalizedPath(configPath);
+    const runtimeConfigPath = normalizedPath(streamTunnelServiceConfigPath());
     const classify = (commandLine: string | null): "plugin" | "gui" | "external" | null => {
         const argument = configArgument(commandLine);
-        if (argument !== null && argument === normalizedPath(configPath)) return "plugin";
+        if (argument !== null && (argument === pluginConfigPath || argument === runtimeConfigPath)) return "plugin";
         if (isGuiConfig(argument)) return "gui";
         if (commandLine && commandLine.trim().length > 0) return "external";
         return null;
@@ -414,7 +442,11 @@ export function inspectWireSock(configPath?: string, guiConfigPath?: string, sna
     const hasManaged = managedServices.length + managedProcessIds.length > 0;
     const hasOwn = ownServices.length + ownProcesses.length > 0;
     if (hasOwn && !hasManaged && externalCount === 0)
-        return { active, owned: true, reliable: true, services, processIds, reason: null, origin: "plugin", managedServices: [], managedProcessIds: [] };
+        return {
+            active, owned: true, reliable: true, services, processIds, reason: null, origin: "plugin",
+            managedServices: [], managedProcessIds: [],
+            configPath: ownServices.map(name => configArgument(commandOf(name))).find((argument): argument is string => argument !== null) ?? pluginConfigPath,
+        };
 
     let origin: WireSockOrigin;
     let reason: string;
@@ -433,7 +465,19 @@ export function inspectWireSock(configPath?: string, guiConfigPath?: string, sna
         origin = "gui";
         reason = "Outra superfície do GoLiveBypass (GUI) está com o WireSock ativo.";
     }
-    return { active, owned: false, reliable: true, services, processIds, reason, origin, managedServices, managedProcessIds };
+    return {
+        active, owned: false, reliable: true, services, processIds, reason, origin, managedServices, managedProcessIds,
+        ownServices, ownProcessIds: ownProcesses.map(process => process.pid),
+    };
+}
+
+/**
+ * O WireSock do plugin ativo ao lado de outro, na GUI ou externo. A parada própria recusa essa
+ * leitura, porque ela tem WireSock alheio, e quem soltar o lock deixa o serviço do plugin sem dono.
+ */
+export function ownWireSockBesideOther(inspection: WireSockInspection): boolean {
+    return inspection.reliable && inspection.active && !inspection.owned
+        && (inspection.ownServices?.length ?? 0) + (inspection.ownProcessIds?.length ?? 0) > 0;
 }
 export async function inspectWireSockAsync(configPath?: string, guiConfigPath?: string): Promise<WireSockInspection> {
     if (!isWindows()) return inspectWireSock(configPath, guiConfigPath);
@@ -450,7 +494,9 @@ export function wireSockSearchRoots(env: NodeJS.ProcessEnv = process.env): strin
         .filter((value): value is string => Boolean(value));
     const roots = new Set<string>();
     for (const directory of programFiles) roots.add(path.join(directory, "WireSock Secure Connect"));
-    if (env.LOCALAPPDATA) roots.add(path.join(env.LOCALAPPDATA, "Microsoft", "WinGet", "Packages"));
+    // WinGet por usuário fica em %LOCALAPPDATA%\Microsoft\WinGet\Packages, que o próprio
+    // usuário reescreve. O serviço WireSock roda como SYSTEM e não pode executar um binário
+    // dessa pasta; sem a raiz, o SDK oficial é instalado em Program Files sob elevação.
     return [...roots];
 }
 
@@ -459,10 +505,21 @@ function pairIfPresent(executable: string): { executable: string; booster: strin
     return fs.existsSync(executable) && fs.existsSync(booster) ? { executable, booster } : null;
 }
 
+function isUserWritablePath(file: string, env: NodeJS.ProcessEnv = process.env): boolean {
+    const target = normalizedPath(file);
+    return [env.LOCALAPPDATA, env.APPDATA, env.USERPROFILE, env.TEMP, env.TMP]
+        .filter((root): root is string => Boolean(root))
+        .some(root => {
+            const base = normalizedPath(root).replace(/\\+$/, "");
+            return target === base || target.startsWith(`${base}\\`);
+        });
+}
+
 function candidatePairs(env: NodeJS.ProcessEnv = process.env): Array<{ executable: string; booster: string }> {
     const pairs: Array<{ executable: string; booster: string }> = [];
     const seen = new Set<string>();
     const add = (executable: string) => {
+        if (isUserWritablePath(executable, env)) return;
         const pair = pairIfPresent(executable);
         const key = executable.toLowerCase();
         if (pair && !seen.has(key)) {
@@ -472,17 +529,6 @@ function candidatePairs(env: NodeJS.ProcessEnv = process.env): Array<{ executabl
     };
     for (const root of wireSockSearchRoots(env)) {
         for (const relative of [WIRESOCK_EXECUTABLE, path.join("sdk", WIRESOCK_EXECUTABLE)]) add(path.join(root, relative));
-        if (!/Packages$/i.test(root)) continue;
-        try {
-            for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-                if (!entry.isDirectory() || !/wiresock|ntkernel\.wiresock/i.test(entry.name)) continue;
-                const packageRoot = path.join(root, entry.name);
-                for (const layout of [packageRoot, path.join(packageRoot, "x64")]) {
-                    add(path.join(layout, WIRESOCK_EXECUTABLE));
-                    add(path.join(layout, "sdk", WIRESOCK_EXECUTABLE));
-                }
-            }
-        } catch {}
     }
     return pairs;
 }
@@ -525,6 +571,35 @@ function scanWireSockCandidates(env: NodeJS.ProcessEnv = process.env): WireSockC
             ? [{ ...pair, executableVersion, boosterVersion }]
             : [];
     });
+}
+
+async function scanWireSockCandidatesAsync(log: WireSockLogger): Promise<WireSockCandidate[]> {
+    const candidates: WireSockCandidate[] = [];
+    for (const pair of candidatePairs()) {
+        try {
+            const files = [pair.executable, pair.booster].map(quotePowerShell).join(",");
+            const script = `$ErrorActionPreference='Stop'; $files=@(${files}); @($files | ForEach-Object { (Get-Item -LiteralPath $_ -ErrorAction Stop).VersionInfo.FileVersion }) | ConvertTo-Json -Compress`;
+            // Só leitura: se a worker parar no meio, a consulta roda de novo no processo. O prazo cobre
+            // um PowerShell frio, que pode passar de 5 s, e com o SDK validado a varredura não se repete
+            // enquanto os arquivos não mudam.
+            const versions = JSON.parse(await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], 15_000, { readOnly: true }));
+            if (Array.isArray(versions) && versions.length === 2 && versions.every(version => typeof version === "string" && /^\d+\.\d+\.\d+\.\d+$/.test(version)))
+                candidates.push({ ...pair, executableVersion: versions[0], boosterVersion: versions[1] });
+        } catch (error) {
+            // Só uma resposta do PowerShell descarta o par: um código de saída, como o de arquivo
+            // ausente, ou uma versão ilegível. Código em texto é falta de resposta (timeout, PowerShell
+            // que nem abriu), e seguir sem o par levaria a baixar o instalador e reinstalar um WireSock
+            // que funciona. O código vai para o log, e a mensagem, que chega ao painel e ao aviso da
+            // live, fica em texto simples.
+            const code = (error as { code?: unknown } | null)?.code;
+            if (typeof code !== "string") continue;
+            log("warn", "não consegui conferir a versão do WireSock instalado", { codigo: code, erro: logError(error) });
+            throw new Error(code === "ETIMEDOUT"
+                ? "Não consegui conferir o WireSock instalado porque o Windows demorou a responder. Nada foi reinstalado. Tente de novo."
+                : "Não consegui conferir o WireSock instalado. Nada foi reinstalado. Tente de novo.");
+        }
+    }
+    return candidates;
 }
 
 export function findWireSockCandidate(env: NodeJS.ProcessEnv = process.env): WireSockCandidate | null {
@@ -743,7 +818,8 @@ function runElevatedInstaller(installer: string, mode: WireSockInstallerMode, ti
     const argumentsLiteral = wireSockInstallerArguments(mode).map(value => quotePowerShell(value)).join(",");
     const command = `try { $p=Start-Process -FilePath ${quotePowerShell(installer)} -ArgumentList @(${argumentsLiteral}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; if($null -eq $p){ exit 1223 }; exit [int]$p.ExitCode } catch { if($_.Exception.NativeErrorCode -eq 1223){ exit 1223 }; Write-Error $_; exit 1 }`;
     return new Promise((resolve, reject) => {
-        const child = execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
+        const args = ["-NoProfile", "-NonInteractive", "-Command", command];
+        const child = execFile("powershell.exe", args, {
             windowsHide: true,
             timeout: timeoutMs,
         }, error => {
@@ -755,7 +831,10 @@ function runElevatedInstaller(installer: string, mode: WireSockInstallerMode, ti
                 reject(new Error(`O instalador WireSock (modo ${mode}) não terminou em ${Math.round(timeoutMs / 1000)} s e foi encerrado.`));
                 return;
             }
-            reject(error);
+            // O código de saída continua no erro e a mensagem vai sem o comando, que traz a pasta
+            // temporária do usuário. O reinício pendente (3010/1641) ganha mensagem própria em
+            // ensureWireSockInstalledOnce.
+            reject(Object.assign(new Error(withoutCommandEcho(error.message, "powershell.exe", args)), { code: (error as { code?: unknown }).code }));
         });
         child.once("error", reject);
     });
@@ -1031,6 +1110,19 @@ async function detectWireSockInstallState(): Promise<WireSockInstallState> {
 }
 
 let installInFlight: Promise<string> | null = null;
+let validatedSdk: { candidate: WireSockCandidate; stamp: string } | null = null;
+
+function wireSockCandidateStamp(candidate: Pick<WireSockCandidate, "executable" | "booster">): string | null {
+    try {
+        return [candidate.executable, candidate.booster].map(file => {
+            const stat = fs.statSync(file);
+            if (!stat.isFile()) throw new Error("SDK ausente");
+            return `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+        }).join("|");
+    } catch {
+        return null;
+    }
+}
 
 export function ensureWireSockInstalled(log: WireSockLogger): Promise<string> {
     installInFlight ??= ensureWireSockInstalledOnce(log).finally(() => { installInFlight = null; });
@@ -1040,9 +1132,17 @@ export function ensureWireSockInstalled(log: WireSockLogger): Promise<string> {
 async function ensureWireSockInstalledOnce(log: WireSockLogger): Promise<string> {
     if (!isWindows()) throw new Error("A VPN do plugin nesta versão exige Windows x64.");
     if (process.arch !== "x64") throw new Error("A VPN do plugin nesta versão exige Windows x64.");
-    const candidates = scanWireSockCandidates();
+    if (validatedSdk && wireSockCandidateStamp(validatedSdk.candidate) === validatedSdk.stamp) {
+        log("info", "reutilizando validação do SDK WireSock sem alterações", { version: validatedSdk.candidate.executableVersion });
+        return validatedSdk.candidate.executable;
+    }
+    validatedSdk = null;
+    const stamps = new Map(candidatePairs().map(pair => [pair.executable, wireSockCandidateStamp(pair)]));
+    const candidates = await scanWireSockCandidatesAsync(log);
     const existing = selectWireSockCandidate(candidates);
     if (existing) {
+        const stamp = wireSockCandidateStamp(existing);
+        if (stamp !== null && stamps.get(existing.executable) === stamp) validatedSdk = { candidate: existing, stamp };
         lastWireSockSelection = { version: existing.executableVersion, upgrade: "nao_necessario" };
         log("info", "WireSock SDK compatível encontrado", { version: existing.executableVersion });
         return existing.executable;
@@ -1113,8 +1213,10 @@ async function ensureWireSockInstalledOnce(log: WireSockLogger): Promise<string>
         const cancelled = exit.code === 1223;
         // Reinicialização pedida pelo setup (3010/1641): a instalação nova pode estar pela metade,
         // não dá para confiar na anterior até o Windows reiniciar (mesma defesa da GUI,
-        // wireSockInstallerExitKind).
-        if (exit.code === 3010 || exit.code === 1641) throw error;
+        // wireSockInstallerExitKind). A mensagem do erro original é só "Command failed:
+        // powershell.exe", sem o comando: o painel recebe o que fazer, e o código continua no erro.
+        if (exit.code === 3010 || exit.code === 1641)
+            throw Object.assign(new Error(`O instalador do WireSock pediu para reiniciar o Windows (código ${exit.code}). Reinicie o computador e ative a VPN de novo.`), { code: exit.code });
         // O setup ja tocou o driver: a maquina nao pode ficar sem saida por causa disso.
         const restore = cancelled ? null : await restoreWireSockNetwork(log, { force: true });
         const installerFolder = windowsInstallerFolderPresent();
@@ -1162,14 +1264,227 @@ export function validateWireGuardProfile(raw: string): WireGuardConfigValidation
     return validateWireGuardConfig(raw);
 }
 
-function serviceScript(executable: string, configPath: string): string {
+/**
+ * Direitos que deixam alterar a pasta do SDK do WireSock: criar arquivos e subpastas, apagar ou
+ * renomear o que há nela, mudar atributos, a ACL ou o dono, além de GENERIC_WRITE e GENERIC_ALL.
+ * Leitura, execução, ReadPermissions e Synchronize ficam de fora, então o RX que Users herda em
+ * Program Files (0x1200A9) não conta. FullControl e Modify não servem de máscara: incluem leitura
+ * e Synchronize, e qualquer ACE de Users passaria por escrita.
+ */
+export const WIRESOCK_FOLDER_WRITE_RIGHTS = 0x2 // WriteData: criar arquivos
+    | 0x4 // AppendData: criar subpastas
+    | 0x10 // WriteExtendedAttributes
+    | 0x40 // DeleteSubdirectoriesAndFiles
+    | 0x100 // WriteAttributes
+    | 0x1_0000 // Delete
+    | 0x4_0000 // ChangePermissions
+    | 0x8_0000 // TakeOwnership
+    | 0x1000_0000 // GENERIC_ALL
+    | 0x4000_0000; // GENERIC_WRITE
+
+/**
+ * Códigos de saída da retomada e do script elevado quando outro WireSock está ativo. A inspeção que
+ * decide iniciar o serviço do plugin pode ter segundos, e o UAC da publicação, bem mais: o próprio
+ * script confere de novo logo antes do início e logo depois dele.
+ */
+export const WIRESOCK_SLOT_EXIT = {
+    /** Visto antes do início: o serviço do plugin não foi iniciado. */
+    refused: 3,
+    /** Visto depois do início: o serviço do plugin foi parado de novo. */
+    stopped: 4,
+    /** Visto depois do início, e o serviço do plugin não parou. */
+    residual: 5,
+} as const;
+
+/**
+ * Trechos da retomada e do script elevado contra outro WireSock ativo ao lado do serviço do plugin:
+ * outro serviço do WireSock fora de Stopped, ou um wiresock-client.exe cujo -config não é um dos
+ * perfis do plugin em `allowed`. Sem a linha de comando, que o Windows não mostra a quem não é admin
+ * num processo do SYSTEM, o processo só é do plugin quando é o do serviço dele. `define` vai antes do
+ * try, `before` logo antes do início e `after` logo depois da espera pelo Running, no mesmo try, com
+ * $name e $expected do script. A leitura que falha depois do início só vai ao stderr, e quem chama
+ * confirma o estado com a inspeção: a retomada que funcionou não vira falha. A parada de volta só
+ * para o serviço do plugin com o comando dele. Na retomada, sem elevação, ela usa o sc.exe stop,
+ * como a pausa, que funciona com a permissão do AST. No script elevado, usa o Stop-Service, como o
+ * resto dele.
+ */
+function otherWireSockGuard(allowed: readonly string[], elevated: boolean): { define: string; before: string; after: string } {
+    const others = VPN_SERVICE_NAMES.filter(name => name !== "wiresock-client-service");
+    const stop = elevated
+        ? "Stop-Service -Name $name -Force"
+        : `& sc.exe stop $name | Out-Null
+      if($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1062){ throw 'Falha ao solicitar parada do serviço WireSock' }`;
+    // O perfil de cada wiresock-client.exe é comparado como texto, como no inspectWireSock: sem as aspas,
+    // com as barras normalizadas e sem diferença de maiúsculas. O caminho não é resolvido, e um nome
+    // curto (8.3), como o %LOCALAPPDATA% pode ter, continua batendo com o caminho que o plugin montou.
+    return {
+        define: `function Test-OtherWireSock {
+  $allowed=@(${allowed.map(file => quotePowerShell(path.win32.resolve(file))).join(",")})
+  $own=@(Get-CimInstance Win32_Service -Filter "Name='wiresock-client-service'" -ErrorAction Stop | Where-Object { $_.Name -eq 'wiresock-client-service' })
+  $ownPid=if($own.Count -gt 0){ [int]$own[0].ProcessId }else{ 0 }
+  foreach($other in @(${others.map(quotePowerShell).join(",")})){
+    $found=@(Get-CimInstance Win32_Service -Filter "Name='$other'" -ErrorAction Stop | Where-Object { $_.Name -eq $other })
+    if($found.Count -gt 0 -and $found[0].State -ne 'Stopped'){ return $true }
+  }
+  foreach($client in @(Get-CimInstance Win32_Process -Filter "Name='wiresock-client.exe'" -ErrorAction Stop)){
+    $commandLine=[string]$client.CommandLine
+    if([string]::IsNullOrWhiteSpace($commandLine)){
+      if($ownPid -gt 0 -and [int]$client.ProcessId -eq $ownPid){ continue }
+      return $true
+    }
+    $match=[regex]::Match($commandLine,'(?i)(?:^|\\s)--?config\\s+(?:"([^"]+)"|(\\S+))')
+    if(-not $match.Success){ return $true }
+    $actual=if($match.Groups[1].Success){$match.Groups[1].Value}else{$match.Groups[2].Value}
+    $normalized=($actual.Trim().Trim('"') -replace '[\\\\/]+','\\')
+    if($allowed -notcontains $normalized){ return $true }
+  }
+  return $false
+}`,
+        before: `if(Test-OtherWireSock){ [Console]::Error.WriteLine('Outro WireSock está ativo. O serviço do plugin não foi iniciado.'); exit ${WIRESOCK_SLOT_EXIT.refused} }`,
+        after: `$conflict=$false
+  try { $conflict=Test-OtherWireSock } catch { [Console]::Error.WriteLine($_.Exception.Message) }
+  if($conflict){
+    try {
+      $started=Get-CimInstance Win32_Service -Filter "Name='$name'" -ErrorAction Stop
+      if(-not $started -or $started.PathName -cne $expected){ throw 'O serviço WireSock mudou e não foi parado' }
+      ${stop}
+      (Get-Service -Name $name).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(20))
+    } catch { [Console]::Error.WriteLine($_.Exception.Message); exit ${WIRESOCK_SLOT_EXIT.residual} }
+    [Console]::Error.WriteLine('Outro WireSock subiu durante o início. O serviço do plugin foi parado de novo.')
+    exit ${WIRESOCK_SLOT_EXIT.stopped}
+  }`,
+    };
+}
+
+/**
+ * Funções do PowerShell para a pasta e o perfil do serviço no ProgramData, usadas pelo script elevado
+ * e pelo que apaga a cópia no logout da Proton.
+ *
+ * A pasta só é reaproveitada no estado em que a publicação a deixa: uma pasta comum, com as regras
+ * protegidas e com o SYSTEM ou os Administradores como dono, e com o perfil dentro, como arquivo comum
+ * de um desses donos. Fora desse estado, o que estiver no caminho é renomeado, e a pasta nova é criada
+ * com o dono e as regras, numa operação só, num nome temporário, e só depois recebe o nome
+ * GoLiveBypass. Isso vale, por exemplo, para a pasta vazia que fica depois do logout e para a que tem
+ * as permissões herdadas do ProgramData, que ficava quando o script falhava antes de aplicar as
+ * regras, como no #506. O nome antigo só é apagado se já estiver vazio, e nada dentro dele é apagado.
+ *
+ * O perfil é sempre um arquivo novo, criado com o dono e as regras dele num nome temporário e depois
+ * renomeado para o nome do perfil. Uma falha antes dessa troca deixa o perfil anterior no lugar.
+ *
+ * A Disable-ServiceProfileService desativa o serviço só quando ele lê a cópia.
+ *
+ * `$owner` é o dono do que o script cria e recebe o controle total junto com o SYSTEM. No serviço, são
+ * os Administradores. `$owners` são os donos aceitos no que já existe, e a conferência do fim aceita
+ * os dois. O teste no Windows usa o próprio usuário como `$owner`, porque sem elevação o dono não pode
+ * ser o grupo dos Administradores. `$required` pede o perfil dentro da pasta.
+ */
+function serviceFolderScript(): string {
+    return `function Test-ServiceItem($item,[string[]]$owners,[bool]$protected){
+  if(-not $item.Exists -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)){ return $false }
+  try { $acl=$item.GetAccessControl() } catch { return $false }
+  return ((-not $protected -or $acl.AreAccessRulesProtected) -and ($owners -contains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value))
+}
+function Test-ServiceFolder([string]$dir,[string[]]$owners,[bool]$required){
+  if(-not (Test-ServiceItem ([IO.DirectoryInfo]::new($dir)) $owners $true)){ return $false }
+  $file=Join-Path $dir 'wiresock-discord.conf'
+  if([IO.Directory]::Exists($file)){ return $false }
+  $item=[IO.FileInfo]::new($file)
+  if(-not $item.Exists){ return (-not $required) }
+  return (Test-ServiceItem $item $owners $false)
+}
+function Initialize-ServiceFolder([string]$dir,[Security.Principal.SecurityIdentifier]$owner,[string[]]$owners){
+  $all=[Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+  $users=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+  $acl=[Security.AccessControl.DirectorySecurity]::new()
+  $acl.SetOwner($owner)
+  $acl.SetAccessRuleProtection($true,$false)
+  foreach($sid in [Security.Principal.SecurityIdentifier]::new('S-1-5-18'),$owner){
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl',$all,'None','Allow'))
+  }
+  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($users,'Traverse','None','None','Allow'))
+  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($users,'ReadAttributes',$all,'None','Allow'))
+  if(Test-ServiceFolder $dir $owners $true){ [IO.Directory]::SetAccessControl($dir,$acl) } else {
+    if([IO.Directory]::Exists($dir) -or [IO.File]::Exists($dir)){
+      $old="$dir.$([guid]::NewGuid().ToString('N')).old"
+      [IO.Directory]::Move($dir,$old)
+      try { [IO.Directory]::Delete($old,$false) } catch {}
+    }
+    $new="$dir.$([guid]::NewGuid().ToString('N')).new"
+    $null=[IO.Directory]::CreateDirectory($new,$acl)
+    try { [IO.Directory]::Move($new,$dir) } catch { try { [IO.Directory]::Delete($new,$false) } catch {}; throw }
+  }
+  if(-not (Test-ServiceFolder $dir (@($owner.Value)+$owners) $false)){ throw 'A pasta do perfil do serviço não ficou protegida' }
+}
+function Write-ServiceProfile([string]$file,[byte[]]$data,[Security.Principal.SecurityIdentifier]$owner){
+  $acl=[Security.AccessControl.FileSecurity]::new()
+  $acl.SetOwner($owner)
+  $acl.SetAccessRuleProtection($true,$false)
+  foreach($sid in [Security.Principal.SecurityIdentifier]::new('S-1-5-18'),$owner){
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))
+  }
+  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'),'ReadAttributes','Allow'))
+  $new="$file.$([guid]::NewGuid().ToString('N')).new"
+  try {
+    $stream=[IO.FileStream]::new($new,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::Write,[IO.FileShare]::None,4096,[IO.FileOptions]::None,$acl)
+    try { $stream.Write($data,0,$data.Length) } finally { $stream.Dispose() }
+    if([IO.File]::Exists($file)){ [IO.File]::Delete($file) }
+    [IO.File]::Move($new,$file)
+  } finally { try { if([IO.File]::Exists($new)){ [IO.File]::Delete($new) } } catch {} }
+}
+function Disable-ServiceProfileService([string]$target){
+  $info=Get-CimInstance Win32_Service -Filter "Name='wiresock-client-service'"
+  if($info -and ([string]$info.PathName).IndexOf($target,[StringComparison]::OrdinalIgnoreCase) -ge 0){ Set-Service -Name $info.Name -StartupType Disabled }
+}`;
+}
+
+/**
+ * O script elevado da publicação. A pasta e o perfil seguem o serviceFolderScript, na pasta ProgramData
+ * do sistema, que o script pede ao Windows, e o perfil que o plugin passa precisa ser o dessa pasta,
+ * caractere por caractere. O hash é conferido nos mesmos bytes que o script grava: se o perfil do
+ * plugin mudar depois de preparado, nada é publicado e o serviço não inicia com um perfil diferente do
+ * que o plugin preparou.
+ *
+ * O serviço que já lê a cópia fica desativado enquanto a pasta e o perfil são trocados, e um registro
+ * com outro perfil não é desativado. O serviço é parado antes da troca do perfil, e só depois de o
+ * perfil ser gravado volta ao início manual. Uma publicação que falha no meio deixa desativado o
+ * serviço que lê a cópia, e a próxima o reativa.
+ */
+function serviceScript(executable: string, configPath: string, sourcePath: string, sha256: string): string {
     const expected = `"${executable}" service -config "${configPath}" -log-level info -network-lock disabled`;
+    const guard = otherWireSockGuard([configPath, sourcePath], true);
     return `$ErrorActionPreference='Stop'
+${guard.define}
+${serviceFolderScript()}
 try {
   $name='wiresock-client-service'
+  $source=${quotePowerShell(sourcePath)}
+  $target=${quotePowerShell(configPath)}
+  $sha=${quotePowerShell(sha256)}
+  # O serviço roda como SYSTEM: o binário escolhido não pode estar numa pasta que o
+  # usuário consiga reescrever (WinGet por usuário, TEMP etc.).
+  $exeAcl=Get-Acl -LiteralPath (Split-Path -Parent ${quotePowerShell(executable)})
+  $current=[Security.Principal.WindowsIdentity]::GetCurrent().User
+  $writeMask=${WIRESOCK_FOLDER_WRITE_RIGHTS}
+  foreach($ace in $exeAcl.Access){
+    if($ace.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow){ continue }
+    # ACE só de herança para subpastas não vale para a pasta nem para os arquivos dela.
+    if((($ace.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) -and (($ace.InheritanceFlags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) -eq 0)){ continue }
+    if((([int]$ace.FileSystemRights) -band $writeMask) -eq 0){ continue }
+    try { $aceSid=$ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]) } catch { continue }
+    if($aceSid -eq $current -or $aceSid.Value -in @('S-1-1-0','S-1-5-11','S-1-5-32-545')){ throw 'A pasta do WireSock é gravável pelo usuário; instale o SDK em Program Files' }
+  }
+  if(-not (Test-Path -LiteralPath $source -PathType Leaf)){ throw 'O perfil do serviço não está disponível' }
+  $dir=Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'GoLiveBypass'
+  if(-not [string]::Equals($target,(Join-Path $dir 'wiresock-discord.conf'),[StringComparison]::Ordinal)){ throw 'O perfil do serviço precisa ficar no ProgramData do sistema' }
+  $data=[IO.File]::ReadAllBytes($source)
+  if(([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($data)) -replace '-') -ine $sha){ throw 'O perfil do serviço mudou durante a preparação' }
+  $admins=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+  Disable-ServiceProfileService $target
+  Initialize-ServiceFolder $dir $admins @('S-1-5-18','S-1-5-32-544')
   $expected=${quotePowerShell(expected)}
   $service=Get-Service -Name $name -ErrorAction SilentlyContinue
   if($service -and $service.Status -ne 'Stopped') { Stop-Service -Name $name -Force; $service.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(20)) }
+  Write-ServiceProfile $target $data $admins
   if(-not $service) {
     & ${quotePowerShell(executable)} install -start-type 3 -config ${quotePowerShell(configPath)} -log-level info -network-lock disabled
     if($LASTEXITCODE -ne 0){ throw 'Falha ao instalar o serviço WireSock' }
@@ -1180,20 +1495,358 @@ try {
   if($change.ReturnValue -ne 0){ throw "Falha ao atualizar o perfil do serviço: $($change.ReturnValue)" }
   $actual=Get-CimInstance Win32_Service -Filter "Name='$name'"
   if($actual.PathName -cne $expected){ throw 'O serviço WireSock permaneceu com outra configuração' }
+  ${guard.before}
   Start-Service -Name $name
   (Get-Service -Name $name).WaitForStatus('Running',[TimeSpan]::FromSeconds(20))
+  ${guard.after}
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
 }
 
+/**
+ * Resultado de um comando do WireSock que pode pedir o UAC. "declined" é o UAC recusado pelo
+ * usuário (código 1223 do Windows), que quem chama trata à parte de uma falha.
+ */
+export type WireSockElevationResult = "ok" | "declined" | "failed";
+
+export async function ensureStreamTunnelControl(configPath: string, log: WireSockLogger): Promise<WireSockElevationResult> {
+    if (!isWindows()) return "failed";
+    try {
+        const identity = await runWindowsCommand("whoami.exe", ["/user", "/fo", "csv", "/nh"], 10_000, { readOnly: true });
+        const sid = identity.match(/\bS-1-(?:5-21|12-1)-\d+-\d+-\d+-\d+\b/)?.[0];
+        if (!sid) throw new Error("Não consegui identificar o usuário Windows para controlar o túnel.");
+        // Consulta, início e parada; não concede alteração de configuração nem de ACL.
+        const script = `$ErrorActionPreference='Stop'
+try {
+  $name='wiresock-client-service'
+  $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
+  $match=[regex]::Match([string]$service.PathName,'(?i)(?:^|\\s)-config\\s+(?:"([^"]+)"|(\\S+))')
+  $actual=if($match.Groups[1].Success){$match.Groups[1].Value}else{$match.Groups[2].Value}
+  if(-not $match.Success -or [IO.Path]::GetFullPath($actual) -ine ${quotePowerShell(path.resolve(configPath))}){ throw 'O serviço WireSock não usa o perfil do plugin' }
+  $sddl=(& sc.exe sdshow $name | Where-Object { $_.Trim().StartsWith('D:') }) -join ''
+  if($LASTEXITCODE -ne 0 -or -not $sddl){ throw 'Não consegui consultar a permissão do serviço WireSock' }
+  $security=[Security.AccessControl.CommonSecurityDescriptor]::new($false,$false,$sddl)
+  $sid=[Security.Principal.SecurityIdentifier]::new(${quotePowerShell(sid)})
+  $mask=0x35
+  $granted=0
+  foreach($ace in $security.DiscretionaryAcl){
+    if($ace.SecurityIdentifier -eq $sid -and $ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed){ $granted=$granted -bor $ace.AccessMask }
+  }
+  if(($granted -band $mask) -eq $mask){ exit 0 }
+  $security.DiscretionaryAcl.AddAccess([Security.AccessControl.AccessControlType]::Allow,$sid,$mask,[Security.AccessControl.InheritanceFlags]::None,[Security.AccessControl.PropagationFlags]::None)
+  $updatedSddl=$security.GetSddlForm([Security.AccessControl.AccessControlSections]::Access)
+  & sc.exe sdset $name $updatedSddl
+  if($LASTEXITCODE -ne 0){ throw 'Não consegui preparar o controle automático do túnel' }
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+        return await runAsAdministratorAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], log);
+    } catch (error) {
+        log("warn", "não consegui preparar o controle automático do túnel", { erro: logError(error) });
+        return "failed";
+    }
+}
+
+/**
+ * Saída do script de revogação quando o usuário tem a permissão do AST no serviço e o Windows nega o
+ * sdset sem elevação (o sc.exe sai com 5, acesso negado). Só ela leva ao UAC: sem a permissão, o
+ * script sai com 0, e outra falha vai para o log sem UAC.
+ */
+export const STREAM_TUNNEL_REVOKE_DENIED_EXIT = 5;
+
+export async function revokeStreamTunnelControl(log: WireSockLogger, configPath = streamTunnelServiceConfigPath()): Promise<boolean> {
+    if (!isWindows()) return true;
+    try {
+        const identity = await runWindowsCommand("whoami.exe", ["/user", "/fo", "csv", "/nh"], 10_000, { readOnly: true });
+        const sid = identity.match(/\bS-1-(?:5-21|12-1)-\d+-\d+-\d+-\d+\b/)?.[0];
+        if (!sid) throw new Error("Não consegui identificar o usuário Windows para revogar o controle do túnel.");
+        // RemoveAccess tira só os bits de consulta, início e parada da ACE do usuário, também
+        // quando ela reúne outros direitos. No powershell.exe não há RemoveAccessSpecific de três
+        // argumentos (o script saía com erro e nada era revogado), e a versão de cinco só remove
+        // uma ACE com exatamente essa máscara.
+        const script = `$ErrorActionPreference='Stop'
+try {
+  $name='wiresock-client-service'
+  $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
+  if(-not $service){ exit 0 }
+  $match=[regex]::Match([string]$service.PathName,'(?i)(?:^|\\s)-config\\s+(?:"([^"]+)"|(\\S+))')
+  $actual=if($match.Groups[1].Success){$match.Groups[1].Value}else{$match.Groups[2].Value}
+  if(-not $match.Success -or [IO.Path]::GetFullPath($actual) -ine ${quotePowerShell(path.win32.resolve(configPath))}){ exit 0 }
+  $sddl=(& sc.exe sdshow $name | Where-Object { $_.Trim().StartsWith('D:') }) -join ''
+  if($LASTEXITCODE -ne 0 -or -not $sddl){ throw 'Não consegui consultar a permissão do serviço WireSock' }
+  $security=[Security.AccessControl.CommonSecurityDescriptor]::new($false,$false,$sddl)
+  $sid=[Security.Principal.SecurityIdentifier]::new(${quotePowerShell(sid)})
+  $mask=0x35
+  $granted=0
+  foreach($ace in $security.DiscretionaryAcl){
+    if($ace.SecurityIdentifier -eq $sid -and $ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed){ $granted=$granted -bor $ace.AccessMask }
+  }
+  if(($granted -band $mask) -eq 0){ exit 0 }
+  $null=$security.DiscretionaryAcl.RemoveAccess([Security.AccessControl.AccessControlType]::Allow,$sid,$mask,[Security.AccessControl.InheritanceFlags]::None,[Security.AccessControl.PropagationFlags]::None)
+  $updatedSddl=$security.GetSddlForm([Security.AccessControl.AccessControlSections]::Access)
+  & sc.exe sdset $name $updatedSddl
+  if($LASTEXITCODE -eq 5){ exit ${STREAM_TUNNEL_REVOKE_DENIED_EXIT} }
+  if($LASTEXITCODE -ne 0){ throw 'Não consegui revogar o controle automático do túnel' }
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+        // O UAC só vem quando o script, sem elevação, acha a permissão e não consegue tirá-la. O UAC
+        // recusado não conta como revogação feita: a permissão continua no serviço.
+        return await runAsAdministratorAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], log, { elevateOnExit: STREAM_TUNNEL_REVOKE_DENIED_EXIT }) === "ok";
+    } catch (error) {
+        log("warn", "não consegui revogar o controle automático do túnel", { erro: logError(error) });
+        return false;
+    }
+}
+
+/**
+ * Saída do script que apaga a cópia do perfil do serviço quando ele acha a cópia e roda sem elevação.
+ * Só ela leva ao UAC: sem a cópia, o script sai com 0.
+ */
+export const SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT = 6;
+
+/**
+ * A remoção da cópia do perfil numa pasta, fora do corpo do script para o teste no Windows rodá-la numa
+ * pasta temporária. Sem a cópia, devolve 0. Com ela e sem elevação, devolve a saída que leva ao UAC.
+ * Com elevação, só apaga com a pasta no estado em que a publicação a deixa, como descrito no
+ * serviceFolderScript, e fora dele lança erro sem apagar nada.
+ */
+function serviceProfileRemovalFunction(): string {
+    return `function Remove-ServiceProfile([string]$dir,[string[]]$owners,[bool]$elevated){
+  $file=Join-Path $dir 'wiresock-discord.conf'
+  if(-not [IO.File]::Exists($file)){ return 0 }
+  if(-not $elevated){ return ${SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT} }
+  if(-not (Test-ServiceFolder $dir $owners $true)){ throw 'A pasta do perfil do serviço não está no estado da publicação' }
+  [IO.File]::Delete($file)
+  return 0
+}`;
+}
+
+/**
+ * Apaga a cópia do perfil que o serviço do plugin lê no ProgramData, com a Remove-ServiceProfile. O
+ * caminho que o plugin passa precisa ser o da pasta ProgramData do sistema, como na publicação. Com
+ * elevação, o serviço que lê a cópia é desativado antes de ela ser apagada.
+ */
+function serviceProfileRemovalScript(configPath: string): string {
+    return `$ErrorActionPreference='Stop'
+${serviceFolderScript()}
+${serviceProfileRemovalFunction()}
+try {
+  $target=${quotePowerShell(configPath)}
+  $dir=Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'GoLiveBypass'
+  if(-not [string]::Equals($target,(Join-Path $dir 'wiresock-discord.conf'),[StringComparison]::Ordinal)){ throw 'O perfil do serviço precisa ficar no ProgramData do sistema' }
+  $elevated=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  if($elevated){ Disable-ServiceProfileService $target }
+  exit (Remove-ServiceProfile $dir @('S-1-5-18','S-1-5-32-544') $elevated)
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+}
+
+/**
+ * Apaga, no logout da Proton, a cópia do perfil no ProgramData e, quando o serviço está registrado para
+ * ler essa cópia, o desativa até a próxima publicação. Sem a cópia, nada muda e não há UAC. Com ela, o
+ * UAC vem uma vez, com o mesmo prazo da publicação para a resposta. Recusado ou com falha, a cópia fica
+ * no ProgramData.
+ */
+export async function removeServiceProfileCopy(log: WireSockLogger, configPath = streamTunnelServiceConfigPath()): Promise<WireSockElevationResult> {
+    if (!isWindows()) return "ok";
+    try {
+        const script = serviceProfileRemovalScript(configPath);
+        return await runAsAdministratorAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], log, { elevateOnExit: SERVICE_PROFILE_REMOVAL_ELEVATE_EXIT, elevatedTimeoutMs: 120_000 });
+    } catch (error) {
+        log("warn", "não consegui apagar a cópia do perfil do serviço WireSock", { erro: logError(error) });
+        return "failed";
+    }
+}
+
+/**
+ * O comando do serviço do plugin que a retomada sem elevação confere antes de iniciá-lo, o mesmo que o
+ * script elevado grava no serviço.
+ */
+function pluginServiceCommand(executable: string, configPath: string): string {
+    return `"${executable}" service -config "${configPath}" -log-level info -network-lock disabled`;
+}
+
+// A leitura do estado vem no mesmo script, depois do catch da retomada, num try só dela e sem exit:
+// um erro do WMI logo depois do Start-Service só deixa o script sem a leitura, e quem chama confirma
+// o estado com outra inspeção. Fora de um try, esse erro fazia o script sair com erro, e a retomada
+// que tinha funcionado caía na publicação com UAC, que para e reinicia o serviço. `configPath` é o
+// perfil do serviço e `pluginConfigPath`, o do plugin, que a conferência de outro WireSock também aceita.
+function resumeServiceScript(executable: string, configPath: string, pluginConfigPath: string): string {
+    const expected = pluginServiceCommand(executable, configPath);
+    const guard = otherWireSockGuard([configPath, pluginConfigPath], false);
+    return `$ErrorActionPreference='Stop'
+${guard.define}
+try {
+  $name='wiresock-client-service'
+  $expected=${quotePowerShell(expected)}
+  $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
+  if(-not $service -or $service.PathName -cne $expected){ throw 'O serviço WireSock mudou; ative a VPN novamente pelo painel' }
+  ${guard.before}
+  Start-Service -Name $name
+  (Get-Service -Name $name).WaitForStatus('Running',[TimeSpan]::FromSeconds(20))
+  ${guard.after}
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+try {
+  ${wireSockSnapshotScript(VPN_SERVICE_NAMES)}
+} catch { [Console]::Error.WriteLine($_.Exception.Message) }`;
+}
+
+// A falha sai com 1 quando a parada foi pedida, ou já estava em curso, e não se confirmou: o serviço
+// ainda pode parar, e quem chama segue lendo o estado. Sai com 2 quando nenhuma parada foi pedida,
+// porque o serviço está em outro perfil, o sc.exe stop foi negado ou a leitura do serviço falhou
+// antes. O serviço segue como estava, e esperar por ele não muda nada.
+function pauseServiceScript(configPath: string, services: string[]): string {
+    // Mantém sc.exe stop, compatível com as permissões mínimas já concedidas pelo AST.
+    const allowed = [path.win32.resolve(configPath), path.win32.resolve(streamTunnelServiceConfigPath())];
+    return `$ErrorActionPreference='Stop'
+$requested=$false
+try {
+  $allowed=@(${allowed.map(quotePowerShell).join(",")})
+  foreach($name in @(${services.map(quotePowerShell).join(",")})){
+    $service=Get-CimInstance Win32_Service -Filter "Name='$name'" -ErrorAction Stop
+    if(-not $service){ continue }
+    $match=[regex]::Match([string]$service.PathName,'(?i)(?:^|\\s)--?config\\s+(?:"([^"]+)"|(\\S+))')
+    $actual=if($match.Groups[1].Success){$match.Groups[1].Value}else{$match.Groups[2].Value}
+    if(-not $match.Success -or $allowed -notcontains [IO.Path]::GetFullPath($actual)){ throw 'O serviço WireSock não usa o perfil do plugin' }
+    $controller=Get-Service -Name $name
+    if($controller.Status -ne 'Stopped'){
+      if($controller.Status -ne 'StopPending'){
+        & sc.exe stop $name | Out-Null
+        if($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1062){ throw 'Falha ao solicitar parada do serviço WireSock' }
+      }
+      $requested=$true
+      $controller.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(20))
+    }
+  }
+  ${wireSockSnapshotScript(VPN_SERVICE_NAMES)}
+} catch { [Console]::Error.WriteLine($_.Exception.Message); if($requested){ exit 1 }; exit 2 }`;
+}
+
+// O script vai uma vez só, como literal, e o próprio wrapper o codifica para o processo elevado.
+// Em base64 duas vezes dentro de um wrapper também em base64, o script do serviço do AST gerava
+// uma linha de comando de mais de 70 mil caracteres, acima do limite de 32.767 do Windows: o
+// processo nem era criado (erro 206), antes de qualquer UAC.
 function elevatedPowerShellArgs(script: string): string[] {
-    const encoded = Buffer.from(script, "utf16le").toString("base64");
     const wrapper = `$ErrorActionPreference='Stop'
+$inner=${quotePowerShell(script)}
+$encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 $principal=New-Object Security.Principal.WindowsPrincipal($identity)
-if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){ & powershell.exe -NoProfile -NonInteractive -EncodedCommand ${encoded}; exit $LASTEXITCODE }
-$child=Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile -NonInteractive -EncodedCommand ${encoded}'
+if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){ & powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded; exit $LASTEXITCODE }
+$child=Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList ('-NoProfile -NonInteractive -EncodedCommand ' + $encoded)
 exit $child.ExitCode`;
     return ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(wrapper, "utf16le").toString("base64")];
+}
+
+/**
+ * Registro, no estado do próprio plugin, do SHA-256 do perfil que o script elevado publicou por
+ * último na cópia protegida do serviço. A retomada sem elevação só confere o comando do serviço e
+ * o inicia, sem ver o conteúdo dessa cópia: sem o registro, depois de uma atualização do Discord
+ * (o AllowedApps leva o caminho da versão instalada), de uma troca de rota ou de um perfil novo, o
+ * AST subia o serviço com o perfil anterior e ainda indicava sucesso.
+ *
+ * O registro só escolhe entre retomar e publicar de novo. Apagado ou alterado, custa no máximo um
+ * UAC a mais ou retoma o perfil que já está na cópia protegida, publicado pelo script elevado; não
+ * muda nenhuma permissão nem o comando do serviço.
+ */
+export const PUBLISHED_SERVICE_PROFILE_FILE = "wiresock-service-published.sha256";
+
+/**
+ * Versão do script elevado que publicou o perfil, gravada no registro antes do SHA-256. A 2 é a que
+ * confere a pasta do ProgramData e grava o perfil como arquivo novo, como descrito no
+ * serviceFolderScript. Um registro de outra versão, ou sem ela, como os das versões anteriores, não
+ * vale para a retomada: a próxima ativação publica de novo, com um UAC, e a pasta passa pela
+ * conferência.
+ */
+export const PUBLISHED_SERVICE_PROFILE_VERSION = 2;
+
+function readPublishedServiceProfile(recordPath: string): string | null {
+    try {
+        const match = /^(\d+):([0-9a-f]{64})$/.exec(fs.readFileSync(recordPath, "utf8").trim());
+        return match && Number(match[1]) === PUBLISHED_SERVICE_PROFILE_VERSION ? match[2] : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Grava o registro de forma atômica, ou o apaga quando `digest` é nulo. Uma falha só vai para o
+ * log e não interrompe a ativação; o efeito é o de um registro apagado ou alterado, descrito acima.
+ */
+function writePublishedServiceProfile(recordPath: string, digest: string | null, log: WireSockLogger): void {
+    const staging = `${recordPath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+        if (digest === null) {
+            fs.rmSync(recordPath, { force: true });
+            return;
+        }
+        fs.writeFileSync(staging, `${PUBLISHED_SERVICE_PROFILE_VERSION}:${digest}`, "utf8");
+        fs.renameSync(staging, recordPath);
+    } catch (error) {
+        try { fs.rmSync(staging, { force: true }); } catch {}
+        // Só o código do erro: a mensagem do fs traz o caminho do registro, na pasta do usuário.
+        const code = (error as { code?: unknown } | null)?.code;
+        log("warn", "não consegui atualizar o registro do perfil publicado no serviço WireSock", { codigo: typeof code === "string" ? code : "desconhecido" });
+    }
+}
+
+/**
+ * O perfil como o serviço do plugin o lê, o SHA-256 dele e o registro da última publicação, ao lado
+ * do perfil do plugin. A retomada sem elevação só vale quando o registro tem esse SHA-256.
+ */
+function serviceProfilePublication(configPath: string, rawConfig: string, allowedApps: string): { sanitized: string; digest: string; record: string } {
+    const sanitized = sanitizeWireGuardConfig(rawConfig, allowedApps);
+    return {
+        sanitized,
+        digest: crypto.createHash("sha256").update(sanitized, "utf8").digest("hex"),
+        record: path.join(path.dirname(path.resolve(configPath)), PUBLISHED_SERVICE_PROFILE_FILE),
+    };
+}
+
+/**
+ * A ativação automática deste perfil retomaria o serviço do plugin sem elevação, como em
+ * startWireSockService: o perfil é o último que o script elevado publicou, e o serviço está
+ * registrado com o comando que a retomada confere, para o SDK numa das pastas aceitas. A leitura do
+ * serviço, sem elevação, só roda com o registro certo e com a cópia do serviço no ProgramData. Sem o
+ * registro, com outro perfil, sem a cópia, sem o serviço, com outro comando ou sem a leitura, a
+ * resposta é false, e nada muda no Windows.
+ */
+export async function streamTunnelServiceResumable(configPath: string, rawConfig: string, allowedAppPaths: string[]): Promise<boolean> {
+    if (!isWindows() || process.arch !== "x64") return false;
+    try {
+        if (!validateWireGuardProfile(rawConfig).valid) return false;
+        const { digest, record } = serviceProfilePublication(configPath, rawConfig, formatAllowedApps(allowedAppPaths));
+        if (readPublishedServiceProfile(record) !== digest) return false;
+        const serviceTarget = streamTunnelServiceConfigPath();
+        if (!fs.existsSync(serviceTarget)) return false;
+        const expected = candidatePairs().map(pair => pluginServiceCommand(pair.executable, serviceTarget));
+        if (expected.length === 0) return false;
+        const names = ["wiresock-client-service"];
+        const output = await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", wireSockSnapshotScript(names)], 8000, { readOnly: true });
+        const command = parseWireSockSnapshot(output, names)?.services[0]?.command;
+        return typeof command === "string" && expected.includes(command);
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * O serviço do plugin ficou ligado ao lado de outro WireSock. Leva `serviceStarted` e `residual`:
+ * quem chama não consegue pará-lo por essa leitura e fica com o lock, em recuperação manual.
+ */
+function otherWireSockResidualError(): Error {
+    return Object.assign(
+        new Error("Outro WireSock está ativo, e o serviço do plugin ficou ligado ao lado dele. Desative o outro WireSock e use Restaurar rede."),
+        { serviceStarted: true, residual: true },
+    );
+}
+
+/**
+ * Erro da retomada ou do script elevado que saiu porque outro WireSock está ativo, pelo código de
+ * saída dele (veja WIRESOCK_SLOT_EXIT), ou null para outro erro. Ele não leva à publicação com UAC
+ * nem à mensagem genérica de permissão de administrador.
+ */
+function otherWireSockStartError(error: unknown): Error | null {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === WIRESOCK_SLOT_EXIT.refused || code === WIRESOCK_SLOT_EXIT.stopped)
+        return new Error("Outro WireSock está ativo. Desative-o antes de usar a VPN do plugin.");
+    if (code === WIRESOCK_SLOT_EXIT.residual) return otherWireSockResidualError();
+    return null;
 }
 
 export async function startWireSockService(
@@ -1201,65 +1854,309 @@ export async function startWireSockService(
     rawConfig: string,
     allowedAppPaths: string[],
     log: WireSockLogger,
+    options: { resumeExisting?: boolean; preferExisting?: boolean; confirmedInspection?: WireSockInspection } = {},
 ): Promise<WireSockStartResult> {
     if (!isWindows() || process.arch !== "x64") throw new Error("A VPN do plugin nesta versão exige Windows x64.");
     const allowedApps = formatAllowedApps(allowedAppPaths);
     const validation = validateWireGuardProfile(rawConfig);
     if (!validation.valid) throw new Error(validation.error);
 
-    const current = inspectWireSock(configPath);
+    const current = options.confirmedInspection ?? await inspectWireSockAsync(configPath);
     if (!current.reliable) throw new Error(current.reason || UNKNOWN_WIRESOCK_STATE);
     if (current.active && !current.owned) throw new Error(current.reason || "WireSock externo já está ativo.");
-    assertPluginServiceSlot(configPath);
     const executable = await ensureWireSockInstalled(log);
     const target = path.resolve(configPath);
+    const serviceTarget = streamTunnelServiceConfigPath();
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    const sanitized = sanitizeWireGuardConfig(rawConfig, allowedApps);
+    const { sanitized, digest, record: publishedRecord } = serviceProfilePublication(target, rawConfig, allowedApps);
     const staging = `${target}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(staging, sanitized, "utf8");
     fs.renameSync(staging, target);
 
-    try {
-        execFileSync("powershell.exe", elevatedPowerShellArgs(serviceScript(executable, target)), {
-            windowsHide: true, stdio: ["ignore", "pipe", "pipe"], timeout: 120_000,
-        });
-    } catch (error) {
+    let resumed = false;
+    let resumedInspection: WireSockInspection | null = null;
+    // A retomada que falha sem passar à publicação e a publicação que falha dão a mensagem
+    // genérica, com o motivo no log. Outro WireSock visto pelo próprio script dá a mensagem dele.
+    // Sem resposta da worker, a retomada ou o script elevado, que segue rodando, podem já ter
+    // iniciado o serviço, e o erro diz isso a quem chama.
+    const startFailure = (error: unknown): Error => {
         try { fs.rmSync(staging, { force: true }); } catch {}
+        const conflict = otherWireSockStartError(error);
+        if (conflict) {
+            log("warn", "outro WireSock ativo ao iniciar o serviço do plugin", { codigo: (error as { code?: unknown }).code, erro: logError(error) });
+            return conflict;
+        }
         log("error", "falha ao iniciar o serviço WireSock", { erro: logError(error) });
-        throw new Error("Não foi possível configurar/iniciar o serviço WireSock. Confira a permissão de administrador e os logs.");
+        const failure = new Error("Não foi possível configurar/iniciar o serviço WireSock. Confira a permissão de administrador e os logs.");
+        return (error as { code?: unknown } | null)?.code === WINDOWS_COMMAND_INTERRUPTED ? Object.assign(failure, { serviceStarted: true }) : failure;
+    };
+    try {
+        if (options.resumeExisting || options.preferExisting) {
+            // A retomada não vê a cópia protegida: só vale para o perfil que o script elevado
+            // publicou por último, e com a cópia ainda no ProgramData, que pode ter sido apagada por
+            // fora. Fora disso, o perfil é publicado de novo, com elevação, e na retomada estrita é erro.
+            const published = readPublishedServiceProfile(publishedRecord);
+            const copied = published === digest && fs.existsSync(serviceTarget);
+            if (copied) {
+                try {
+                    const script = resumeServiceScript(executable, serviceTarget, target);
+                    const output = await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], 120_000);
+                    resumed = true;
+                    const snapshot = parseWireSockSnapshot(output, VPN_SERVICE_NAMES);
+                    if (snapshot) resumedInspection = inspectWireSock(target, undefined, snapshot);
+                } catch (error) {
+                    // Sem resposta da worker, a retomada pode já ter iniciado o serviço: publicar de novo
+                    // pediria outro UAC e reiniciaria o serviço. Com outro WireSock ativo, a publicação
+                    // também não serve: ele continuaria lá.
+                    if (options.resumeExisting || (error as { code?: unknown } | null)?.code === WINDOWS_COMMAND_INTERRUPTED || otherWireSockStartError(error)) throw error;
+                    log("info", "retomada do serviço WireSock falhou; publicando com elevação", { erro: logError(error) });
+                }
+            } else {
+                if (options.resumeExisting) throw new Error("O perfil do serviço WireSock mudou; ative a VPN novamente pelo painel");
+                log("info", "perfil do serviço WireSock não é o último publicado; publicando com elevação", {
+                    motivo: published === digest ? "cópia do serviço ausente"
+                        : published !== null ? "perfil mudou"
+                            : fs.existsSync(publishedRecord) ? "registro inválido ou de outra versão" : "sem registro de publicação",
+                });
+            }
+        }
+    } catch (error) {
+        throw startFailure(error);
+    }
+    if (!resumed) {
+        // A retomada valida o comando exato do serviço; reconfigurá-lo exige uma inspeção nova. Ela
+        // fica fora do catch da publicação: as mensagens dela, de outro perfil no serviço ou de estado
+        // desconhecido, já dizem ao usuário o que fazer, e a mensagem genérica as escondia.
+        await assertPluginServiceSlot(configPath);
+        try {
+            // O script pode falhar depois de já ter trocado a cópia protegida: o registro antigo sai
+            // antes, e o novo só entra depois de o script terminar com sucesso.
+            writePublishedServiceProfile(publishedRecord, null, log);
+            await runWindowsCommand("powershell.exe", elevatedPowerShellArgs(serviceScript(executable, serviceTarget, target, digest)), 120_000);
+            writePublishedServiceProfile(publishedRecord, digest, log);
+        } catch (error) {
+            throw startFailure(error);
+        }
     }
 
-    const inspection = inspectWireSock(target);
+    // A retomada e a publicação terminam com o serviço iniciado. Depois da retomada, sem a leitura do
+    // próprio script, ou com ela incompleta, o estado é confirmado pela inspeção que repete leituras
+    // incompletas. Se o serviço não se confirmar, o erro leva `serviceStarted`, porque ele pode ter
+    // ficado ligado. Ligado ao lado de outro WireSock, leva também `residual`.
+    const inspection = resumedInspection?.reliable
+        ? resumedInspection
+        : await (resumed ? inspectWireSockUntilReliableAsync(target) : inspectWireSockAsync(target));
+    const unconfirmed = () => Object.assign(
+        new Error("O serviço WireSock não confirmou o perfil do plugin após a ativação."),
+        { serviceStarted: true },
+    );
     if (!inspection.reliable) {
         log("error", "WireSock não confirmou o perfil próprio após a ativação", { motivo: inspection.reason || UNKNOWN_WIRESOCK_STATE });
-        throw new Error("O serviço WireSock não confirmou o perfil do plugin após a ativação.");
+        throw unconfirmed();
+    }
+    if (ownWireSockBesideOther(inspection)) {
+        log("error", "serviço WireSock próprio ficou ativo ao lado de outro WireSock", { motivo: inspection.reason || "outro WireSock ativo" });
+        throw otherWireSockResidualError();
     }
     if (!inspection.active || !inspection.owned) {
         log("error", "WireSock não confirmou o perfil próprio após a ativação", { motivo: inspection.reason || "serviço ausente" });
-        throw new Error("O serviço WireSock não confirmou o perfil do plugin após a ativação.");
+        throw unconfirmed();
     }
     // Sanitized profiles omit DNS; activation cannot reset another adapter's saved DNS.
-    log("info", "serviço WireSock ativo com filtro por aplicativo", { config: target, allowedApps });
-    return { executable, configPath: target, allowedApps };
+    log("info", "serviço WireSock ativo com filtro por aplicativo", { config: target, allowedApps, reused: resumed });
+    return { executable, configPath: target, allowedApps, serviceReused: resumed };
 }
 
-function runAsAdministrator(file: string, args: string[], log: WireSockLogger): boolean {
+/**
+ * Com o stderr em pipe, o powershell.exe chamado com -EncodedCommand manda o stream de erro como
+ * CLIXML. O progresso ("Preparing modules for first use.") e os avisos do Start-Service, um a cada
+ * 2 s enquanto o serviço não sobe, vêm antes do motivo e o empurrariam para fora do log. Ficam só
+ * os registros de erro e o texto escrito direto com [Console]::Error, que é como os scripts do
+ * plugin dão o motivo. Objetos, como progresso e informação, e os outros registros, como aviso,
+ * verbose e debug, saem inteiros. Sem CLIXML, o texto fica como veio.
+ */
+function unwrapPowerShellErrorStream(stderr: string): string {
+    if (!/#< CLIXML|<\/?Objs\b/.test(stderr)) return stderr.replace(/\s+/g, " ").trim();
+    const entities: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: "\"", apos: "'" };
+    const kept: string[] = [];
+    // `objects` conta os <Obj> abertos e `stream` é o fluxo do <S S="..."> aberto fora deles.
+    let objects = 0;
+    let stream: string | null = null;
+    const keep = (text: string) => {
+        if (objects > 0 || (stream !== null && stream !== "error")) return;
+        kept.push(stream === null ? text : text
+            .replace(/&(lt|gt|amp|quot|apos);/g, (_entity, name: string) => entities[name])
+            .replace(/_x([0-9A-Fa-f]{4})_/g, (_escape, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))));
+    };
+    let last = 0;
+    for (const tag of stderr.matchAll(/<(\/?)(Objs?|S)\b([^<>]*?)(\/?)>/g)) {
+        keep(stderr.slice(last, tag.index));
+        last = tag.index + tag[0].length;
+        const [, closing, name, attributes, empty] = tag;
+        if (name === "Objs" || empty) continue;
+        if (name === "Obj") objects = Math.max(0, objects + (closing ? -1 : 1));
+        else if (objects === 0) stream = closing ? null : (/\bS="([^"]*)"/.exec(attributes)?.[1] ?? "").toLowerCase();
+    }
+    keep(stderr.slice(last));
+    return kept.join(" ").replace(/#< CLIXML/g, " ").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Erro de um comando do WireSock que falhou: a mensagem sem o eco do comando e o código, como
+ * antes, e em `stderr`, que o logError lê primeiro, o motivo que o comando escreveu.
+ */
+function windowsCommandError(file: string, args: readonly string[], failure: WireSockCommandFailure): Error {
+    const error = Object.assign(new Error(withoutCommandEcho(failure.message, file, args)), { code: failure.code });
+    const reason = unwrapPowerShellErrorStream(failure.stderr ?? "");
+    if (!reason) return error;
+    const label = `[${path.win32.basename(file)} ${typeof failure.code === "number" ? `exit=${failure.code}` : failure.code ?? "sem-exit"}]`;
+    // Cabe nos 500 caracteres que o logError guarda. Os scripts do plugin escrevem o motivo no fim e
+    // um erro do próprio PowerShell traz a mensagem no começo: um texto maior fica com as duas pontas.
+    const room = 500 - label.length - 1;
+    const detail = reason.length <= room ? reason : `${reason.slice(0, 120)} ... ${reason.slice(-(room - 125))}`;
+    return Object.assign(error, { stderr: `${label} ${detail}` });
+}
+
+/**
+ * Código do erro de um comando do WireSock que a worker recebeu e não respondeu: ela parou pelo
+ * vigia, por erro ou no encerramento do plugin, e o comando pode já ter rodado. Não é resposta do
+ * comando, e quem chama não o repete nem pede o UAC por causa dele.
+ */
+export const WINDOWS_COMMAND_INTERRUPTED = "EWORKERINTERRUPTED";
+
+/**
+ * O comando dentro do processo, quando a worker não o roda: o mesmo arquivo e os mesmos argumentos,
+ * com execFile assíncrono e nunca execFileSync. Criar o processo volta a custar a thread principal,
+ * mas a espera, inclusive por um UAC aberto, não. A resposta tem a forma da que a worker devolve.
+ */
+function runWindowsCommandInProcess(file: string, args: string[], timeoutMs: number): Promise<WireSockSnapshotRun> {
+    const { promise, resolve } = Promise.withResolvers<WireSockSnapshotRun>();
+    let settled = false;
+    const settle = (run: WireSockSnapshotRun) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(backstop);
+        resolve(run);
+    };
+    // O callback do execFile só vem quando o processo sai. Um processo que nem o timeout encerra
+    // seguraria para sempre a fila do controlador: com a mesma folga do vigia da worker, o comando
+    // vira timeout e o processo fica para trás.
+    const backstop = setTimeout(() => settle({
+        ran: true, stdout: null, error: { message: `execFile ${file} ETIMEDOUT (o processo não saiu depois do timeout)`, code: "ETIMEDOUT" },
+    }), timeoutMs + 2_000);
     try {
-        execFileSync(file, args, { stdio: "ignore", windowsHide: true, timeout: 30_000 });
-        return true;
-    } catch {
+        const child = execFile(file, args, { encoding: "utf8", windowsHide: true, timeout: timeoutMs }, (error, stdout, stderr) => {
+            if (!error) {
+                settle({ ran: true, stdout: String(stdout ?? "").trim() || null });
+                return;
+            }
+            // Como na worker: o fim do stderr vai à parte, e a mensagem do Node fica sem ele, só com o
+            // comando. O processo encerrado pelo timeout vira ETIMEDOUT, como no execFileSync dela.
+            const text = String(stderr ?? "");
+            const timedOut = error.killed === true;
+            let message = String(error.message);
+            if (message.endsWith(`\n${text}`)) message = message.slice(0, -(text.length + 1));
+            if (timedOut) message = `execFile ${file} ETIMEDOUT`;
+            const tail = text.trim().slice(-16_000);
+            settle({ ran: true, stdout: null, error: { message, code: timedOut ? "ETIMEDOUT" : error.code ?? undefined, ...(tail ? { stderr: tail } : {}) } });
+        });
+        // A worker roda o comando com o stdin fechado: aqui também nada fica esperando entrada.
+        child.stdin?.end();
+    } catch (error) {
+        const failure = error as { message?: unknown; code?: unknown } | null;
+        const code = typeof failure?.code === "string" || typeof failure?.code === "number" ? failure.code : undefined;
+        settle({ ran: true, stdout: null, error: { message: String(failure?.message ?? error), code } });
+    }
+    return promise;
+}
+
+async function runWindowsCommand(file: string, args: string[], timeoutMs: number, options: { readOnly?: boolean } = {}): Promise<string> {
+    let result = await runWireSockCommandOutsideMainThread(file, args, timeoutMs);
+    // A worker não recebeu o comando (sem worker_threads neste ambiente, ou o envio falhou): ele roda
+    // aqui. Uma leitura, como o whoami e a versão do SDK, também roda aqui, uma vez, quando a worker
+    // para sem responder: repetir uma consulta não muda nada no Windows.
+    if (!result.ran && (result.reason === "unavailable" || options.readOnly)) result = await runWindowsCommandInProcess(file, args, timeoutMs);
+    // Um comando que muda o Windows e ficou sem resposta não se repete: ele pode já ter parado o
+    // serviço ou aberto o UAC.
+    if (!result.ran) throw Object.assign(new Error(`A worker do AST parou antes de responder ao comando do WireSock (${WINDOWS_COMMAND_INTERRUPTED}).`), { code: WINDOWS_COMMAND_INTERRUPTED });
+    if (result.error) throw windowsCommandError(file, args, result.error);
+    return result.stdout ?? "";
+}
+
+/**
+ * Comando do PowerShell que abre `file` elevado, pelo UAC, e sai com o código dele. Sem o try, a
+ * falha do Start-Process, como o UAC recusado, só encerrava a instrução: `exit $p.ExitCode` com
+ * `$p` nulo saía com 0, e a recusa contava como sucesso. Agora a recusa sai com 1223, o código do
+ * Windows para ela, e outra falha sai com 1, com o motivo no stderr. Sem processo, nada rodou
+ * elevado, e o comando sai como na recusa, igual ao do instalador. Uma exceção que traz o
+ * Win32Exception é reconhecida pelo código, em qualquer idioma. O Start-Process do Windows
+ * PowerShell o troca por uma InvalidOperationException só com a mensagem, e aí vale a mensagem do
+ * Windows para o 1223, que o mesmo processo gera no mesmo idioma.
+ */
+function elevatedStartCommand(file: string, args: string[]): string {
+    const argumentList = args.map(arg => quotePowerShell(arg)).join(",");
+    return `try { $p=Start-Process -FilePath ${quotePowerShell(file)} -ArgumentList @(${argumentList}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop; if($null -eq $p){ exit 1223 }; exit [int]$p.ExitCode } catch { $declined=(New-Object ComponentModel.Win32Exception 1223).Message; if($_.Exception.GetBaseException().NativeErrorCode -eq 1223 -or ($declined -and $_.Exception.Message.Contains($declined))){ exit 1223 }; [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+}
+
+/**
+ * Registra a tentativa elevada que não deu certo e diz se foi o UAC recusado ou outra falha. O
+ * execFileSync dá o código de saída em `status`, e a worker e o execFile, em `code`.
+ */
+function elevationFailure(error: unknown, log: WireSockLogger): "declined" | "failed" {
+    const failure = error as { status?: unknown; code?: unknown } | null;
+    const code = failure?.status ?? failure?.code;
+    if (code === 1223) {
+        log("warn", "elevação do WireSock recusada no UAC", { codigo: 1223 });
+        return "declined";
+    }
+    log("warn", "operação elevada do WireSock falhou", { erro: logError(error), ...(typeof code === "number" || typeof code === "string" ? { codigo: code } : {}) });
+    return "failed";
+}
+
+/**
+ * Roda o comando sem elevação e, quando ele falha, de novo pelo UAC. O prazo da tentativa elevada
+ * inclui o tempo que o usuário leva para responder ao UAC: são 30 s, ou `elevatedTimeoutMs`.
+ */
+async function runAsAdministratorAsync(file: string, args: string[], log: WireSockLogger, options: { elevateOnExit?: number; elevatedTimeoutMs?: number } = {}): Promise<WireSockElevationResult> {
+    try {
+        await runWindowsCommand(file, args, 30_000);
+        return "ok";
+    } catch (unelevated) {
+        const code = (unelevated as { code?: unknown } | null)?.code;
+        // Sem resposta da worker, não se sabe se o comando rodou nem se falharia: o UAC só vem depois de
+        // uma resposta dele. Quem chama registra o erro.
+        if (code === WINDOWS_COMMAND_INTERRUPTED) throw unelevated;
+        // Com `elevateOnExit`, só esse código de saída mostra que falta o administrador. Outra falha
+        // volta a quem chama, também sem UAC.
+        if (options.elevateOnExit !== undefined && code !== options.elevateOnExit) throw unelevated;
         try {
-            const argumentList = args.map(arg => quotePowerShell(arg)).join(",");
-            const script = `$p=Start-Process -FilePath ${quotePowerShell(file)} -ArgumentList @(${argumentList}) -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode`;
-            execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-                stdio: "ignore", windowsHide: false, timeout: 30_000,
-            });
-            return true;
+            await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", elevatedStartCommand(file, args)], options.elevatedTimeoutMs ?? 30_000);
+            return "ok";
         } catch (error) {
-            log("warn", "operação elevada do WireSock falhou", { erro: logError(error) });
-            return false;
+            return elevationFailure(error, log);
         }
     }
+}
+
+function runAsAdministratorSync(file: string, args: string[], log: WireSockLogger): WireSockElevationResult {
+    try {
+        execFileSync(file, args, { stdio: "ignore", windowsHide: true, timeout: 30_000 });
+        return "ok";
+    } catch {
+        try {
+            execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", elevatedStartCommand(file, args)], {
+                stdio: "ignore", windowsHide: false, timeout: 30_000,
+            });
+            return "ok";
+        } catch (error) {
+            return elevationFailure(error, log);
+        }
+    }
+}
+
+/** Para as paradas síncronas, que só precisam saber se deu certo: a recusa e a falha já vão para o log. */
+function runAsAdministrator(file: string, args: string[], log: WireSockLogger): boolean {
+    return runAsAdministratorSync(file, args, log) === "ok";
 }
 
 function killProcesses(processIds: number[], label: string, log: WireSockLogger): void {
@@ -1304,14 +2201,15 @@ export async function stopOwnedWireSock(
     configPath: string,
     log: WireSockLogger,
     confirmedInspection?: WireSockInspection,
-    options?: { manual?: boolean },
+    options?: { manual?: boolean; serviceOnly?: boolean },
 ): Promise<WireSockCleanupResult> {
     if (!isWindows()) return { stopped: true, servicesResidual: [], processResidual: [], networkLockReset: false, dnsCleared: false, dnsFlushed: false };
     // `manual` marca a Restaurar rede do usuário (#306): é a única ação que segue
     // com a leitura inconclusiva. Sem ele (watchdog, quit, boot, rollback de
     // ativação) uma inspeção desconhecida continua recusando a parada.
     const manual = options?.manual === true;
-    const initial = confirmedInspection ?? inspectWireSock(configPath);
+    const serviceOnly = options?.serviceOnly === true && !manual;
+    const initial = confirmedInspection ?? (serviceOnly ? await inspectWireSockAsync(configPath) : inspectWireSock(configPath));
     if (!initial.reliable && !manual) {
         const error = initial.reason || UNKNOWN_WIRESOCK_STATE;
         log("warn", "limpeza adiada porque o estado do WireSock é desconhecido", { motivo: error });
@@ -1327,18 +2225,34 @@ export async function stopOwnedWireSock(
     if (!initial.reliable && manual)
         log("warn", "restauração manual segue sem ownership comprovado", { motivo: initial.reason || UNKNOWN_WIRESOCK_STATE, servicos: initial.services, pids: initial.processIds });
 
-    for (const name of initial.services) {
+    let confirmedStopped: WireSockInspection | null = null;
+    // A pausa que sai com 2 nem pediu a parada (veja o pauseServiceScript), e só a leitura final
+    // decide. As 20 leituras seguravam a fila do controlador por 10 s ou mais sem mudar o resultado.
+    // Com 1, ou sem código de saída, como no timeout, uma parada lenta ainda pode terminar nelas.
+    let stopNotRequested = false;
+    if (serviceOnly) {
+        try {
+            const output = await runWindowsCommand("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", pauseServiceScript(configPath, initial.services)], 30_000);
+            const snapshot = parseWireSockSnapshot(output, VPN_SERVICE_NAMES);
+            const current = inspectWireSock(configPath, undefined, snapshot);
+            if (current.reliable && !current.active) confirmedStopped = current;
+        } catch (error) {
+            stopNotRequested = (error as { code?: unknown } | null)?.code === 2;
+            log("warn", "não consegui pausar o serviço WireSock sem elevação", { erro: logError(error) });
+        }
+    }
+    for (const name of serviceOnly ? [] : initial.services) {
         // Serviços listados são os que a leitura confirmou em execução; na ação
         // manual a parada segue mesmo sem o argumento de configuração legível.
-        if (manual || containsConfig(serviceCommand(name), configPath)) {
+        if (manual || containsConfig(serviceCommand(name), configPath) || containsConfig(serviceCommand(name), streamTunnelServiceConfigPath())) {
             if (!runAsAdministrator("sc.exe", ["stop", name], log))
                 log("warn", "não consegui solicitar parada do serviço WireSock", { servico: name, modo: manual ? "manual" : "proprio" });
         }
     }
     if (manual && initial.processIds.length) killProcesses(initial.processIds, "da restauração manual", log);
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; !confirmedStopped && attempt < (serviceOnly ? (stopNotRequested ? 0 : 20) : 2); attempt++) {
         await wait(500);
-        const current = await inspectWireSockUntilReliable(configPath);
+        const current = await (serviceOnly ? inspectWireSockUntilReliableAsync(configPath) : inspectWireSockUntilReliable(configPath));
         if (!current.reliable) {
             if (!manual) {
                 const error = current.reason || UNKNOWN_WIRESOCK_STATE;
@@ -1356,23 +2270,33 @@ export async function stopOwnedWireSock(
             if (current.processIds.length) killProcesses(current.processIds, "da restauração manual", log);
             continue;
         }
-        if (!current.active) break;
+        if (!current.active) {
+            if (serviceOnly) confirmedStopped = current;
+            break;
+        }
         if (!current.owned) {
             const error = current.reason || "WireSock externo apareceu durante a limpeza";
             log("error", "limpeza interrompida ao detectar WireSock externo", { motivo: error });
             return { stopped: false, servicesResidual: current.services, processResidual: current.processIds, networkLockReset: false, dnsCleared: false, dnsFlushed: false, error };
         }
-        killOwnProcesses(current.processIds, log);
+        if (!serviceOnly) killOwnProcesses(current.processIds, log);
     }
 
     // Profiles omit DNS and disable network-lock. Config/PID ownership cannot
     // authorize a global lock or DNS reset, including for an external adapter down.
     const networkLockReset = false;
     const dnsCleared = false;
-    const residual = await inspectWireSockUntilReliable(configPath);
+    const residual = confirmedStopped ?? await (serviceOnly ? inspectWireSockUntilReliableAsync(configPath) : inspectWireSockUntilReliable(configPath));
+    // Sem as leituras do laço, na pausa que nem pediu a parada, esta é a única depois do script. Um
+    // WireSock que não é nosso dá o erro de WireSock externo, como no laço, e não o de resíduo próprio.
+    if (residual.reliable && residual.active && !residual.owned) {
+        const error = residual.reason || "WireSock externo apareceu durante a limpeza";
+        log("error", "limpeza encontrou WireSock externo na leitura final", { motivo: error });
+        return { stopped: false, servicesResidual: residual.services, processResidual: residual.processIds, networkLockReset: false, dnsCleared: false, dnsFlushed: false, error };
+    }
     const stopped = residual.reliable && !residual.active;
     let dnsFlushed = false;
-    if (stopped && initial.active && initial.owned) {
+    if (!serviceOnly && stopped && initial.active && initial.owned) {
         try {
             execFileSync("ipconfig.exe", ["/flushdns"], { stdio: "ignore", windowsHide: true, timeout: 10_000 });
             dnsFlushed = true;

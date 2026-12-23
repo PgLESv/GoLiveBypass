@@ -82,7 +82,7 @@ import * as proton from "./vpn-proton";
 import { safeDiagnosticDetail } from "./vpn-types";
 import { createOperationId, createPluginLogger, formatarLinhaDoArquivo, montarResumoDoPlugin, pendingNamespaceRelaunch, trimJsonlTailByBytes, type PluginLogContext } from "./plugin-log";
 
-const PLUGIN_VERSION = "2.0.21";
+const PLUGIN_VERSION = "2.0.22";
 const PLUGIN_ASSET = "goLiveBypass-vencord.zip";
 const PLUGIN_CHECKSUM_ASSET = `${PLUGIN_ASSET}.sha256`;
 const GITHUB_RELEASES_URL = "https://api.github.com/repos/PgLESv/GoLiveBypass/releases?per_page=20";
@@ -113,6 +113,7 @@ function requiredFilesForPlatform(platform: NodeJS.Platform = process.platform, 
         "update-security.ts",
         "proton-manual-selection.ts",
         "stability.ts",
+        "stream-tunnel.ts",
         "vpn-controller.ts",
         "vpn-proton.ts",
         "vpn-types.ts",
@@ -404,6 +405,7 @@ function pluginEnabled(): boolean {
 function controllerSettings(): PluginSettingsRecord {
     const stored = pluginSettings();
     return {
+        automaticStreamTunnel: stored.automaticStreamTunnel !== false,
         mode: stored.vpnMode === "custom" ? "custom" : "proton",
         customConfigPath: typeof stored.customConfigPath === "string" ? stored.customConfigPath : "",
         protonUsername: typeof stored.protonUsername === "string" ? stored.protonUsername : "",
@@ -1027,17 +1029,42 @@ export function enableAutomatic(_: IpcMainInvokeEvent) {
     return runLogOperation("vpn-autostart", () => controller.enableAutomatic());
 }
 
-export function shutdown(_: IpcMainInvokeEvent) {
+export function prepareStreamTunnel(_: IpcMainInvokeEvent) {
+    return runLogOperation("stream-tunnel-prepare", () => controller.prepareStreamTunnel());
+}
+
+export function pauseStreamTunnel(_: IpcMainInvokeEvent, streamKey: unknown) {
+    return runLogOperation("stream-tunnel-pause", () => controller.pauseStreamTunnel(streamKey));
+}
+
+export function releaseStreamTunnelControl(_: IpcMainInvokeEvent) {
+    return runLogOperation("stream-tunnel-release", () => controller.releaseStreamTunnelControl());
+}
+
+export function shutdown(_: IpcMainInvokeEvent, options?: unknown) {
     // Desativar o userplugin no Windows não reinicia o Discord para não interromper
     // chamadas em andamento. No Linux, contudo, um processo dentro de netns não consegue
     // voltar à rede host sem relaunch; portanto pedimos relaunch externo apenas no Linux.
+    // O stop do plugin pede `releaseControl` e revoga a permissão do AST depois da parada. Desativado
+    // nas configurações, sem esse stop, o plugin revoga pelo renderer, sem parar a VPN.
+    const releaseControl = (options as { releaseControl?: unknown } | null | undefined)?.releaseControl === true;
     controller.cancelProtonLogin();
-    disposeWireSockSnapshotWorker();
-    return runLogOperation("vpn-shutdown", () => controller.shutdown(process.platform === "linux"));
+    return runLogOperation("vpn-shutdown", () => controller.shutdown(process.platform === "linux", { releaseControl }))
+        .finally(disposeWireSockSnapshotWorker);
 }
 
 export function restoreNetwork(_: IpcMainInvokeEvent) {
     return runLogOperation("vpn-restore", () => controller.restoreNetwork());
+}
+
+// O build do código que este processo carregou ao abrir o Discord. A janela lê o plugin do disco a cada
+// carregamento, e este processo não: depois de uma atualização, a janela recarregada sem reiniciar o
+// Discord roda o build novo sobre este código antigo, sem as funções novas dele. O renderer compara os
+// dois e pede o reinício. A marca é o BUILD_TIMESTAMP, que o Vencord e o Equicord gravam igual em todos
+// os arquivos de um mesmo build. A versão não serve: as duas constantes PLUGIN_VERSION são trocadas à
+// mão e já ficaram diferentes numa mesma release, o que pediria o reinício para sempre.
+export function getBridgeBuild(_: IpcMainInvokeEvent): number {
+    return BUILD_TIMESTAMP;
 }
 
 export function restartDiscord(_: IpcMainInvokeEvent) {
@@ -2867,6 +2894,9 @@ app.on("before-quit", event => {
     // (restore.catch(log).finally(app.quit)): o que falhou fica no log e o boot seguinte
     // adota owner.lock + WireSock para concluir a restauracao. Continuar vivo nao restaura
     // nada -- so esconde o erro e deixa o usuario sem conseguir fechar nem reabrir.
+    //
+    // O fechamento nao revoga a permissao do AST: a revogacao fica para a acao do usuario
+    // (desmarcar a opcao, desativar o plugin ou Restaurar rede), e o UAC dela seguraria o fechamento.
     void runLogOperation("vpn-shutdown", () => controller.shutdown(false))
         .then(result => {
             if (!result.success)

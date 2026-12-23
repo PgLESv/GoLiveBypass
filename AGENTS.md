@@ -5,6 +5,7 @@
 - Responda em português, de forma direta. Conclua o trabalho solicitado e informe mudanças, validação e limitações reais.
 - Prossiga com inspeções, edições reversíveis e verificações necessárias ao pedido. Resolva escolhas rotineiras pelo contexto; pergunte quando faltar uma decisão que altere materialmente o resultado ou autorização para uma ação externa.
 - **O mantenedor (`pdl-clay`) é colaborador com permissão de push no repositório de produção (`bezumiya/GoLiveBypass`).** Merge de PR revisado, criação/movimentação de tag da versão pedida, disparo do workflow de release e publicação da release **já estão autorizados** quando o pedido aparece na conversa: não peça confirmação adicional nem pare no rascunho esperando um aval que já foi dado. Merge de PR de terceiro: confira o diff e os checks, comente o que achou e mergeie. Só operações destrutivas fora do pedido (apagar ou sobrescrever release/tag alheia, force-push, reescrever histórico compartilhado, apagar branch remota) pedem autorização explícita.
+- **Todo merge — próprio, de terceiro ou de agente — exige revisão de segurança proporcional ao diff (`git diff BASE..HEAD`) antes do merge.** Registre achados e mitigações no PR. Cubra no mínimo: execução de comandos/scripts e interpolação de caminhos (shell/PowerShell), elevação e escopo de privilégio (UAC, sudo, DACL de serviço), download e verificação de integridade, segredos em logs/artefatos/relatos, validação de entrada vinda do Discord/rede/IPC, TOCTOU em arquivos e configuração, e regressões nos caminhos Linux/legados. Risco alto/crítico sem mitigação bloqueia o merge; risco aceito fica documentado na conversa e no PR. A revisão não substitui os testes da mudança.
 - Instruções explícitas do usuário prevalecem sobre orientações de skills, respeitando as regras do ambiente. Planejamento, brainstorming, documentos de design e revisões formais devem ser proporcionais à tarefa; não exigir aprovação de plano para toda correção ou edição documental.
 - Use skills quando sua finalidade corresponder à tarefa, não por mera coincidência de palavras. Leia referências somente quando necessárias. Se uma skill impedir o avanço, cite o arquivo e a regra exata que causou o bloqueio.
 - Preserve alterações existentes do usuário. Um pedido de correção não implica publicação, deploy ou envio de mensagens; siga a autorização já dada sem pedi-la novamente.
@@ -13,6 +14,10 @@
 ## Arquitetura e arquivos
 
 A arquitetura atual da GUI Windows/Linux é **WireGuard por aplicativo**: todo o tráfego do Discord usa o túnel, o restante do computador mantém sua rede normal e o `app.asar` permanece vanilla. Proxy/PAC, Tor e injeção são caminhos legados ainda presentes no repositório. Não aplicar as premissas de mídia direta do legado ao WireGuard; não presumir paridade de plugin e standalone com a GUI.
+
+No plugin Windows, `automaticStreamTunnel` vem ligado por padrão e respeita a escolha explícita de desligá-lo: inicia o túnel próprio antes de transmitir (`STREAM_CREATE`) ou assistir (`STREAM_WATCH`), inclusive após reabrir o Discord, usando a configuração salva sem ativação manual no painel. Pausa após todas as conexões de live solicitadas ficarem prontas, sem relançar o Discord. Essa troca é uma exceção ao transporte contínuo; não é split-tunnel exclusivo de vídeo e não se aplica à GUI ou ao Linux.
+
+Quando a preparação inicia o túnel, o renderer retoma o gateway preservando a sessão e aguarda `CONNECTION_RESUMED`/`CONNECTION_OPEN` antes de enviar a solicitação da live. Serviço WireSock em execução e esperas fixas não substituem essa confirmação; probes continuam apenas diagnósticos.
 
 | Área | Onde começar |
 | --- | --- |

@@ -20,7 +20,9 @@ export function findWindowsDiscordInstall(
   existsSync: ExistsSync = fs.existsSync,
   readdirSync: (target: string) => string[] = (target) => fs.readdirSync(target),
 ): WindowsDiscordInstall | null {
-  const directExeNames = [`${flavour}.exe`, `${flavour.toLowerCase()}.exe`];
+  const directExeNames = flavour === "DiscordPhoenix"
+    ? ["discord-phoenix.exe", "DiscordPhoenix.exe"]
+    : [`${flavour}.exe`, `${flavour.toLowerCase()}.exe`];
   let directExePath: string | undefined;
   try {
     const entries = readdirSync(rootPath);

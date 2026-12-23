@@ -45,6 +45,7 @@ export function protonUsernamesMatch(expected: string, actual: string): boolean 
 }
 
 export interface VpnSettings {
+    automaticStreamTunnel?: boolean;
     mode: VpnMode;
     customConfigPath: string;
     protonUsername: string;
@@ -94,6 +95,7 @@ export interface VpnRouteInfo {
 }
 
 export interface VpnStatus {
+    streamTunnelPaused?: boolean;
     state: VpnState;
     platform: VpnPlatform;
     architecture: string;
@@ -123,6 +125,8 @@ export type VpnOperationCode =
     | "AUTHORIZATION_TIMEOUT";
 
 export interface VpnOperationResult {
+    /** O renderer deve retomar o gateway antes de enviar o pedido da live. */
+    tunnelStarted?: boolean;
     success: boolean;
     state: VpnState;
     code?: VpnOperationCode;
@@ -130,6 +134,16 @@ export interface VpnOperationResult {
     error?: string;
     /** Ativação automática do boot recusada de propósito: não é falha para o usuário. */
     suppressed?: boolean;
+    /**
+     * Só na preparação do AST: o AST não ficou pronto, e a live sai mesmo assim pela conexão atual,
+     * com `error` como motivo do aviso. Quem lê é o renderer.
+     */
+    direct?: boolean;
+    /**
+     * Com `direct`: o túnel do plugin ficou ligado sem a permissão da pausa, e a call segue na VPN até
+     * Restaurar rede. O renderer avisa disso também quando a live foi cancelada durante a preparação.
+     */
+    tunnelKept?: boolean;
 }
 
 export interface WireGuardConfigValidation {
@@ -138,6 +152,7 @@ export interface WireGuardConfigValidation {
 }
 
 export const DEFAULT_VPN_SETTINGS: Readonly<VpnSettings> = Object.freeze({
+    automaticStreamTunnel: true,
     mode: "proton",
     customConfigPath: "",
     protonUsername: "",
@@ -161,6 +176,7 @@ export function normalizeVpnSettings(raw: unknown): VpnSettings {
         .join(",");
 
     return {
+        automaticStreamTunnel: value.automaticStreamTunnel !== false,
         mode,
         customConfigPath: text("customConfigPath", 2048),
         protonUsername: text("protonUsername", 320),
@@ -192,6 +208,9 @@ export function sanitizeWireGuardConfig(raw: string, allowedApps: string): strin
 
     const lines = raw.split(/\r?\n/)
         .filter(line => !/^\s*(?:#@ws:)?AllowedApps\s*=/i.test(line))
+        // O serviço WireSock lê este perfil como SYSTEM: comandos do perfil (PostUp e
+        // equivalentes) não entram no arquivo do serviço.
+        .filter(line => !/^\s*(?:#@ws:)?(?:PreUp|PostUp|PreDown|PostDown|SaveConfig)\s*=/i.test(line))
         .map(line => /^\s*DNS\s*=/i.test(line) ? "" : line);
     // O WireSock só lê AllowedApps dentro de [Peer]; em [Interface] a linha é ignorada e o
     // túnel vale para o computador inteiro. Vai no fim da primeira seção [Peer].

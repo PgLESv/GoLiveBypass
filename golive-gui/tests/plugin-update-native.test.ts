@@ -20,6 +20,57 @@ function updateBlock(): string {
 }
 
 describe("updater nativo do plugin", () => {
+  it.each([false, true])("aguarda a restauração antes de encerrar a worker; falha: %s", async fail => {
+    const source = ts.createSourceFile("native.ts", native, ts.ScriptTarget.Latest, true);
+    const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "shutdown")!;
+    const javascript = ts.transpileModule(declaration.getText(source), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    let complete!: () => void;
+    let disposed = false;
+    const pending = new Promise<void>((resolve, reject) => { complete = () => fail ? reject(new Error("fixture")) : resolve(); });
+    const controller = { cancelProtonLogin() {}, shutdown: () => pending };
+    const exports = {} as { shutdown: (event: unknown) => Promise<void> };
+    new Function("exports", "controller", "disposeWireSockSnapshotWorker", "runLogOperation", "process", javascript)(
+      exports, controller, () => { disposed = true; }, (_prefix: string, operation: () => Promise<void>) => operation(), { platform: "win32" },
+    );
+    const operation = exports.shutdown(null);
+    expect(disposed).toBe(false);
+    const result = fail ? expect(operation).rejects.toThrow("fixture") : expect(operation).resolves.toBeUndefined();
+    complete();
+    await result;
+    expect(disposed).toBe(true);
+  });
+
+  // Desativar o plugin revoga a permissão do AST; fechar o Discord, que também para a VPN, não.
+  it("só o stop do plugin pede a revogação da permissão do AST ao parar a VPN", async () => {
+    const source = ts.createSourceFile("native.ts", native, ts.ScriptTarget.Latest, true);
+    const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "shutdown")!;
+    const javascript = ts.transpileModule(declaration.getText(source), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const calls: unknown[][] = [];
+    const controller = { cancelProtonLogin() {}, shutdown: async (...args: unknown[]) => { calls.push(args); } };
+    const exports = {} as { shutdown: (event: unknown, options?: unknown) => Promise<void> };
+    new Function("exports", "controller", "disposeWireSockSnapshotWorker", "runLogOperation", "process", javascript)(
+      exports, controller, () => {}, (_prefix: string, operation: () => Promise<void>) => operation(), { platform: "win32" },
+    );
+    await exports.shutdown(null, { releaseControl: true });
+    await exports.shutdown(null);
+    await exports.shutdown(null, null);
+    await exports.shutdown(null, { releaseControl: "true" });
+    expect(calls).toEqual([
+      [false, { releaseControl: true }],
+      [false, { releaseControl: false }],
+      [false, { releaseControl: false }],
+      [false, { releaseControl: false }],
+    ]);
+
+    const quit = native.slice(native.indexOf('app.on("before-quit"'), native.indexOf('app.on("will-quit"'));
+    expect(quit).toContain("controller.shutdown(false)");
+    expect(quit).not.toContain("releaseControl");
+  });
+
   it("consulta a coleção de releases e seleciona pelo canal", () => {
     expect(native).toMatch(/\/repos\/(?:bezumiya|PgLESv)\/GoLiveBypass\/releases\?per_page=20/);
     expect(native).not.toContain("/repos/pdl-clay/GoLiveBypass/releases/latest");
