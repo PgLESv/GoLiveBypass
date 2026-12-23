@@ -46,7 +46,7 @@ import { clientDisplayLabel, normalizePreferredDiscordClient, selectLaunchInstal
 import { assembleWindowsDiscoverySnapshotFromRaw, collectWindowsDiscoveryPowerShell, collectWindowsDiscoveryPowerShellAsync, collectWindowsDiscoverySnapshot, createWindowsDiscoveryCache, failedWindowsDiscoveryRawFor, rootsForEnvironment, toPublicWindowsDiscoveryInstall, windowsSquirrelUpdaterPath, type WindowsDiscoveryEnvironment, type WindowsDiscoveryRaw, type WindowsDiscoverySnapshot, type WindowsDiscoverySnapshotCollectors } from "./windows-discord-discovery";
 import { shouldAskRoutePreference } from "./route-preference-prompt";
 import { argsExperimentaisDoDiscord } from "./discord-args";
-import { settlesWithin, trafficMonitorPlan, runningImageNames, waitForProcessRunning, waitForProcessStopped, whenProcessStops, type ProcessProbeState } from "./wait-condition";
+import { settlesWithin, trafficMonitorPlan, runningImageNames, waitForProcessRunning, waitForProcessStopped, type ProcessProbeState } from "./wait-condition";
 import { TUNNEL_STARTUP_SETTLE_MS, waitForTunnelStartupSettle } from "./tunnel-startup";
 import { linuxPreflightRepairable, parseLinuxPreflight, linuxPreflightMessage, type LinuxPreflight } from "./linux-preflight";
 import { createProcSeams } from "./linux-proc-seams";
@@ -756,7 +756,7 @@ async function toggleFromTray() {
       });
     } else if ((await getStatusAsync()) === "ACTIVE") {
       cancelStartupBypassRestore();
-      await deactivateAll({ manterDiscordAberto: true });
+      await deactivateAll();
       persistBypassEnabled(false);
     } else {
       await activateBypass(null);
@@ -1477,7 +1477,6 @@ function assinaturaAtivacao(proxyAddress: string): string {
 }
 
 async function activateBypass(event: any) {
-  pararDesativacaoAdiada();
   if (ativacaoCorrente !== null) {
     logger.info("ativacao", "ja ha uma ativacao em andamento; aguardando a mesma conclusao");
     return ativacaoCorrente;
@@ -1675,35 +1674,7 @@ async function executarAtivacao(event: any) {
   persistBypassEnabled(true);
 }
 
-// Desativacao adiada: o Discord que ja esta aberto segue no tunel ate fechar; so entao o
-// WireSock desce. A proxima abertura do Discord ja sai pela rede normal.
-let cancelarDesativacaoAdiada: (() => void) | null = null;
-
-function pararDesativacaoAdiada() {
-  cancelarDesativacaoAdiada?.();
-  cancelarDesativacaoAdiada = null;
-}
-
-function agendarDesativacaoAdiada() {
-  pararDesativacaoAdiada();
-  const generation = windowsRouteGeneration;
-  logger.info("wiresock", "desativacao.adiada", { motivo: "discord aberto segue no tunel ate fechar" });
-  cancelarDesativacaoAdiada = whenProcessStops(discordProcessStateAsync, () => {
-    cancelarDesativacaoAdiada = null;
-    if (generation !== windowsRouteGeneration || quitting) return;
-    void withWireSockLifecycle("desativacao-adiada", async () => {
-      if (generation !== windowsRouteGeneration) return;
-      const recovery = await recoverWireSockNetwork();
-      logger.info("wiresock", "desativacao.adiada.concluida", { ok: recovery.ok, residual: recovery.residual });
-      if (!recovery.ok) windowsRouteState = "recovery_required";
-      refreshWindowStatus();
-      void refreshTray();
-    }).catch((error) => logger.error("wiresock", "desativacao.adiada.falhou", { erro: String((error as Error)?.message ?? error) }));
-  }, { intervalMs: 10_000 }); // 10 s: o tunel cai ate 10 s depois de fechar o Discord, com metade dos tasklist
-}
-
-async function deactivateAll(options: { manterDiscordAberto?: boolean } = {}) {
-  pararDesativacaoAdiada();
+async function deactivateAll() {
   stopProtonFailoverMonitor();
   pararWgStatsWatchdog();
   stopWindowsRouteWatchdog();
@@ -1724,12 +1695,6 @@ async function deactivateAll(options: { manterDiscordAberto?: boolean } = {}) {
     await withWireSockLifecycle("desativacao", async () => {
       // Rele a condicao ja dentro da fila: uma troca de rota pode ter entrado
       // pouco antes desta desativacao e nao pode sobreviver a ela.
-      if ((hadWireSock || (await isWireSockActiveAsync())) && options.manterDiscordAberto && (await discordIsRunningAsync())) {
-        clearSessionMarker();
-        windowsRouteState = "inactive";
-        agendarDesativacaoAdiada();
-        return;
-      }
       if (hadWireSock || (await isWireSockActiveAsync())) {
         await killDiscord();
         const recovery = await recoverWireSockNetwork();
@@ -3474,7 +3439,7 @@ ipcMain.handle("deactivate", async (event) => {
   if (IS_LINUX) {
     await withWireSockLifecycle("desativar-linux", () => linuxDeactivate(() => {}));
   } else {
-    await deactivateAll({ manterDiscordAberto: true });
+    await deactivateAll();
   }
   persistBypassEnabled(false);
   refreshTray().catch(() => {});

@@ -1,5 +1,13 @@
 import { wireSockOwnershipPowerShell } from "./wiresock-ownership";
 
+// O adaptador virtual do WireSock so fica habilitado enquanto ha tunel: ligado a toa, ele atrapalha
+// outras VPNs. Os dois trechos rodam em worker ja elevado e nunca derrubam a operacao principal.
+const ENABLE_VIRTUAL_ADAPTER = `try { Get-NetAdapter -InterfaceDescription 'WireSock Virtual Adapter*' -ErrorAction Stop | Where-Object { $_.Status -eq 'Disabled' } | Enable-NetAdapter -Confirm:$false -ErrorAction Stop } catch {}`;
+const DISABLE_VIRTUAL_ADAPTER = `try {
+    Get-NetAdapter -InterfaceDescription 'WireSock Virtual Adapter*' -ErrorAction Stop | Where-Object { $_.Status -ne 'Disabled' } | Disable-NetAdapter -Confirm:$false -ErrorAction Stop
+    $result.adapterDisabled = $true
+  } catch {}`;
+
 // Encode PowerShell instead of interpolating paths into cmd.exe. Only the
 // exact GUI profile may authorize stopping or retargeting an existing service.
 export function wireSockServiceScript(executable: string, config: string, resultPath?: string): string {
@@ -77,6 +85,7 @@ try {
   $actual = Get-WireSockInfo
   if (-not $actual -or $actual.PathName -cne $expected) { throw 'CONFIG_FAILED: O serviço WireSock permaneceu com outra configuração' }
 
+  ${ENABLE_VIRTUAL_ADAPTER}
   $lastStartError = ''
   for ($attempt = 1; $attempt -le 2; $attempt++) {
     try {
@@ -150,6 +159,7 @@ try {
   Start-Sleep -Milliseconds 500
   if ((Get-GoLiveWireSockOwnership).active) { throw 'WIRESOCK_INSPECTION_FAILED: outra instância iniciou durante a ativação' }
   Remove-Item -LiteralPath $resultPath, $stdoutPath, $stderrPath${supervisor ? ", $stopFlag, ($stopFlag + '.result')" : ""} -Force -ErrorAction SilentlyContinue
+  ${ENABLE_VIRTUAL_ADAPTER}
   $arguments = @('run', '-config', ('"' + ${literal(config)} + '"'), '-log-level', 'info', '-network-lock', 'disabled')
   $child = Start-Process -FilePath ${literal(executable)} -ArgumentList $arguments -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath -WindowStyle Hidden -PassThru -ErrorAction Stop
   # Cache the native handle before Refresh: Windows PowerShell otherwise loses
@@ -223,7 +233,7 @@ if (-not $result.stopped) { exit 1 }
  * wireSockOwnershipPowerShell ja tenha sido incluido antes.
  */
 function wireSockStopAndReportPowerShell(resultLiteral: string): string {
-  return `$result = [PSCustomObject]@{ stopped=$false; attempts=0; resetNetworkLock=$false; dnsCleared=$false; dnsFlushed=$false; servicesResidual=@(); processResidual=$false; residual=@() }
+  return `$result = [PSCustomObject]@{ stopped=$false; attempts=0; resetNetworkLock=$false; dnsCleared=$false; dnsFlushed=$false; servicesResidual=@(); processResidual=$false; residual=@(); adapterDisabled=$false }
 try {
   $initial = Get-GoLiveWireSockOwnership
   $result.attempts = 1
@@ -237,6 +247,7 @@ try {
   $final = Get-GoLiveWireSockOwnership
   $result.stopped = -not $final.active
   if ($final.active) { throw 'STOP_TIMEOUT: WireSock próprio ainda está em execução' }
+  ${DISABLE_VIRTUAL_ADAPTER}
 } catch {
   $result.residual = @($_.Exception.Message)
   $result.stopped = $false

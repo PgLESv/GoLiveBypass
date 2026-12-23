@@ -6,6 +6,15 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Corrigido
+
+- **Windows: "Desativar" encerra a VPN na hora.** Com o Discord aberto, o `wiresock-client.exe` continuava rodando até o Discord fechar, inclusive da bandeja, enquanto a GUI mostrava "inativo". Agora o túnel cai imediatamente e o Discord é reiniciado na rede normal.
+- **Windows: o WireSock Virtual Adapter é desabilitado quando o túnel para.** O adaptador ficava ligado o tempo todo e podia atrapalhar outras VPNs. Ele é reabilitado na próxima ativação, sem pedido extra de administrador. Vale para Desativar, Sair, Restaurar internet com túnel ativo e queda da GUI. O plugin Vencord não mexe no adaptador, porque para o serviço sem elevação.
+
+### Sincronização Upstream (GoLiveBypass 2.0.22)
+
+- Túnel automático para lives no plugin Windows, seletor de cliente Discord com RustCord e Discord Phoenix, `wg setconf` resiliente ao AppArmor no Linux e recuperação de sessão Proton corrompida.
+
 ### Removido
 
 - Fork: cliente macOS (`golive-gui-mac/`), workflows `release-macos.yml` e `macos-tests.yml` e o job `macos` do `build-gui.yml`. O fork deixa de gerar ou publicar builds macOS; a regra para merges futuros do upstream está no `AGENTS.md`.

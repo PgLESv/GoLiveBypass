@@ -133,7 +133,6 @@ describe("menos processos: leituras compartilhadas e fora da thread principal", 
 
   it("o monitor do card consulta o ping a cada 10 s e revisa o netsh de 30 em 30 s sem o adaptador", () => {
     expect(main).toContain("trafficMonitorPlan(tique++, contadoresDisponiveis)");
-    expect(main).toMatch(/whenProcessStops\(discordProcessStateAsync[\s\S]{0,900}intervalMs: 10_000/);
   });
 });
 

@@ -96,18 +96,15 @@ describe("guarda de ativacao duplicada", () => {
     expect(fnBody).toContain("if (!recovery.ok)");
   });
 
-  it("desativar pelo usuario mantem o Discord aberto no tunel e so derruba o WireSock quando ele fecha", () => {
+  it("desativar derruba o WireSock na hora, mesmo com o Discord aberto", () => {
     const src = fs.readFileSync(path.resolve(process.cwd(), "electron/main.ts"), "utf8");
-    const fnStart = src.indexOf("async function deactivateAll(");
-    const fnBody = src.slice(fnStart, fnStart + 2800);
-    expect(fnBody).toMatch(/options\.manterDiscordAberto && \(await discordIsRunningAsync\(\)\)\) \{[\s\S]{0,200}agendarDesativacaoAdiada\(\);[\s\S]{0,20}return;/);
-    expect(src).toContain("cancelarDesativacaoAdiada = whenProcessStops(discordProcessStateAsync,");
-    expect(src).toMatch(/async function activateBypass\(event: any\) \{\r?\n  pararDesativacaoAdiada\(\);/);
-    // O Sair do app limpa na hora: sem a GUI viva, ninguem derrubaria o tunel depois.
+    // Adiar a parada ate o Discord fechar deixava a VPN rodando com o app mostrando inativo.
+    expect(src).not.toMatch(/manterDiscordAberto|agendarDesativacaoAdiada/);
+    const handler = src.slice(src.indexOf('ipcMain.handle("deactivate"'));
+    expect(handler.slice(0, handler.indexOf("persistBypassEnabled(false)"))).toContain("await deactivateAll();");
     // Chamado direto, sem embrulhar na fila: o deactivateAll ja se serializa e a fila nao e reentrante.
     expect(src).toContain("? deactivateAll()");
     expect(src).not.toContain('withWireSockLifecycle("encerrar-windows"');
-    expect(src.split("deactivateAll({ manterDiscordAberto: true })").length - 1).toBe(2);
   });
 
   it("nao relanca o Discord enquanto a restauracao do WireSock ou da rede falhou", () => {

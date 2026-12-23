@@ -1604,6 +1604,8 @@ export interface WireSockCleanupResult {
   servicesResidual: string[];
   processResidual: boolean;
   residual: string[];
+  /** So diagnostico no log: adaptador virtual do WireSock desabilitado apos a parada. */
+  adapterDisabled?: boolean;
 }
 
 export interface WindowsNetworkCheck {
