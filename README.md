@@ -887,10 +887,9 @@ standalone/
 ├── GoLiveBypass-Standalone.ps1    # Windows: instala direto no Discord
 └── golivebypass-standalone.sh     # Linux: o mesmo
 
-golive-gui/                        # app Electron de um clique (Windows, macOS e Linux AppImage): injeta o
-                                   #   standalone, mora na bandeja / barra de menus e reverte
-                                   #   ao sair pelo ícone de lá. scripts/sync-bypass.mjs
-                                   #   mantém a cópia embutida idêntica ao standalone
+golive-gui/                        # app Electron de um clique (Windows, macOS e Linux AppImage): liga o
+                                   #   túnel só para o Discord, mora na bandeja / barra de
+                                   #   menus e desliga ao sair pelo ícone de lá
 
 tests/
 └── test-posix.sh                  # suíte de portabilidade: roda os instaladores em containers

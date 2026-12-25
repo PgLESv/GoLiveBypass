@@ -12,6 +12,7 @@ vi.mock('child_process', () => ({
   spawn: vi.fn(() => {
     const child = Object.assign(new EventEmitter(), {
       stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn(),
+      stdin: Object.assign(new EventEmitter(), { end: vi.fn() }),
     });
     queueMicrotask(() => {
       if (state.json !== undefined) child.stdout.emit('data', Buffer.from(JSON.stringify(state.json)));

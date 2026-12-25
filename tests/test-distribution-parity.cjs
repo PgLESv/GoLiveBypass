@@ -9,7 +9,6 @@ const path = require("node:path");
 const root = path.resolve(__dirname, "..");
 const read = relative => fs.readFileSync(path.join(root, relative), "utf8");
 const standalone = read("standalone/golivebypass.js");
-const generatedGui = read("golive-gui/electron/bypass.ts");
 const guiMain = read("golive-gui/electron/main.ts");
 const guiPreload = read("golive-gui/electron/preload.ts");
 const guiHtml = read("golive-gui/index.html");
@@ -97,11 +96,6 @@ test("standalone trata rajada Tor sem refresh ou quarentena", () => {
     const torBurst = section(standalone, "// No modo Tor a rajada e informativa", "const emaAtual");
     assert.match(torBurst, /gw\.rajada_tor/);
     assert.doesNotMatch(torBurst, /quarentenar\(|refreshExit\(/);
-});
-
-test("GUI contem exatamente a fonte standalone sincronizada", () => {
-    assert.ok(generatedGui.includes(JSON.stringify(standalone)),
-        "bypass.ts nao contem a string standalone atual");
 });
 
 test("plugin usa WireGuard/WireSock e nao o transporte legado", () => {

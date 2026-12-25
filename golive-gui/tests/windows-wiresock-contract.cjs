@@ -19,7 +19,7 @@ const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'Windo
 const literal = s => "'" + s.replace(/'/g, "''") + "'";
 const report = { scope: 'CONTRACT ONLY: fake executable, mocked service/process discovery; no WireSock, driver, UAC or routing validation', root, cases: [] };
 function run(file, result) {
-  const args = result ? elevatedPowerShellFileArgs(file, result) : ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file];
+  const args = result ? elevatedPowerShellFileArgs(file, fs.readFileSync(file, 'utf8'), result) : ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file];
   const r = cp.spawnSync(ps, args, { encoding: 'utf8', timeout: 30000, windowsHide: true });
   if (r.error) throw r.error;
   return r;

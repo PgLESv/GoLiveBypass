@@ -7,7 +7,6 @@ import {
   nativeImage,
   Tray,
   shell,
-  clipboard,
 } from "electron";
 import path, { dirname } from "path";
 import { fileURLToPath } from "url";
@@ -31,10 +30,10 @@ import * as logger from "./logger";
 import * as discordscan from "./discordscan";
 import { descreverFalhaDaTela, resultadoDaOperacao } from "./relato-resumo";
 import * as logsDir from "./logsDir";
-import { ensureWireSockInstalled, listRunningImageNamesAsync, getWireSockAdapterTrafficNetshAsync, pingHostAsync, trafficSample, type TunnelStats, type WireSockAdapterTraffic, getWireSockConnectionStatus, getWireSockConnectionStatusAsync, getWireSockAdapterTraffic, getWireSockAdapterTrafficAsync, hasWireSockAdapterTrafficIncrease, isWireSockActive, isWireSockActiveAsync, startWireSockService, switchWireSockService, recoverWireSockNetwork, verifyWindowsNetwork, type WireSockConnectionStatus, wireSockSelectionForReport } from "./wiresock";
+import { ensureWireSockInstalled, listRunningImageNamesAsync, getWireSockAdapterTrafficNetshAsync, pingHostAsync, trafficSample, type TunnelStats, type WireSockAdapterTraffic, getWireSockConnectionStatusAsync, getWireSockAdapterTraffic, getWireSockAdapterTrafficAsync, hasWireSockAdapterTrafficIncrease, isWireSockActiveAsync, startWireSockService, switchWireSockService, recoverWireSockNetwork, verifyWindowsNetwork, type WireSockConnectionStatus, } from "./wiresock";
 import { guiEnvironmentSnapshot } from "./env-snapshot";
 import { installerFolderDiagnosis } from "./wiresock-install-diag";
-import { classifyWgReadiness, getWgStats, getWgStatsAsync, iniciarWgStatsWatchdog, pararWgStatsWatchdog, type WgTunnelStats } from "./wgstats";
+import { classifyWgReadiness, getWgStatsAsync, iniciarWgStatsWatchdog, pararWgStatsWatchdog, type WgTunnelStats } from "./wgstats";
 import { caminhoLogWireSock, lerResumoLogWireSock, respostaNaSessaoAtual, servidorSemResposta } from "./wiresock-log";
 import { automaticExcludedCountries, classifyFailoverHealth, FailoverHealthTracker, FAILOVER_ROUTE_TIMEOUT_MS, FAILOVER_SAMPLE_INTERVAL_MS, routeCandidateUsable, routePoolDirectory, readRoutePoolManifest, makeRoutePoolManifest, routePoolMatches, ROUTE_POOL_RESERVE_COUNT, ROUTE_POOL_TOTAL, safeRoutePoolPath, writeRoutePoolManifest, type ProtonRouteMetadata, type ProtonRoutePoolManifest } from "./route-failover";
 import { validateWgConfContent } from "./wg-validator";
@@ -748,16 +747,14 @@ async function toggleFromTray() {
       const status = await linuxStatus();
       if (status === "ACTIVE") {
         cancelStartupBypassRestore();
-        await withWireSockLifecycle("desativar-linux-bandeja", () => linuxDeactivate(() => {}));
-        persistBypassEnabled(false);
+        await withWireSockLifecycle("desativar-linux-bandeja", () => linuxDeactivate(() => {})).finally(() => persistBypassEnabled(false));
       }
       else await withWireSockLifecycle("ativar-linux-bandeja", async () => {
         return linuxActivate(() => {});
       });
     } else if ((await getStatusAsync()) === "ACTIVE") {
       cancelStartupBypassRestore();
-      await deactivateAll();
-      persistBypassEnabled(false);
+      await deactivateAll().finally(() => persistBypassEnabled(false));
     } else {
       await activateBypass(null);
     }
@@ -1046,14 +1043,6 @@ function logWindowsDiscoveryRoots(
   discordscan.scanRaizes(testadas, achadas);
 }
 
-
-function getWinDiscordInstalls(options: WindowsDiscoveryReadOptions = {}): DiscordInstall[] {
-  const env = readWindowsDiscoveryEnvironment();
-  discordscan.scanInicio("win32", env.LOCALAPPDATA);
-  const snapshot = withNoAsar(() => windowsDiscoveryCache.read(options));
-  return installsFromWindowsSnapshot(snapshot);
-}
-
 function getMacDiscordInstalls(): DiscordInstall[] {
   const roots = ["/Applications", path.join(homedir(), "Applications")];
   const installs: DiscordInstall[] = [];
@@ -1088,16 +1077,6 @@ function getMacDiscordInstalls(): DiscordInstall[] {
   return installs;
 }
 
-function getDiscordInstalls(options: WindowsDiscoveryReadOptions = {}): DiscordInstall[] {
-  // No Linux quem decide e o script standalone (--status/--yes); a varredura
-  // win32/mac aqui so vale nos outros SOs — e logar o scan win no Linux so
-  // confundiria o diagnostico ("localappdata=ausente" sem sentido).
-  if (IS_LINUX) return [];
-  return withNoAsar(() =>
-    isMac ? getMacDiscordInstalls() : getWinDiscordInstalls(options),
-  );
-}
-
 function installsFromWindowsSnapshot(snapshot: WindowsDiscoverySnapshot): DiscordInstall[] {
   logWindowsDiscoveryHealth(snapshot.sourceFailure, snapshot.sourceFailureDetail);
   for (const candidate of snapshot.installs) {
@@ -1113,8 +1092,8 @@ function installsFromWindowsSnapshot(snapshot: WindowsDiscoverySnapshot): Discor
   return installs;
 }
 
-// Mesmo veredito da varredura sincrona, sem travar a janela: o PowerShell roda
-// fora do thread principal e so a montagem toca o disco.
+// Sem travar a janela: o PowerShell roda fora do thread principal e so a montagem
+// toca o disco.
 async function getWindowsDiscordInstallsAsync(options: WindowsDiscoveryReadOptions = {}): Promise<DiscordInstall[]> {
   const env = readWindowsDiscoveryEnvironment();
   discordscan.scanInicio("win32", env.LOCALAPPDATA);
@@ -1699,9 +1678,10 @@ async function deactivateAll() {
         await killDiscord();
         const recovery = await recoverWireSockNetwork();
         if (!recovery.ok) {
-          windowsRouteState = "recovery_required";
           throw new Error(`Não consegui restaurar a rede: WireSock=${recovery.residual.join(", ") || "limpeza incompleta"}; rede=${recovery.error || "não validada"}. Use "Restaurar internet" e tente novamente.`);
         }
+        // O tunel ja caiu: o que falhar daqui em diante e so o Discord que nao abriu.
+        windowsRouteState = "inactive";
         const restarted = await startDiscordAndConfirm(installs, "desativacao");
         clearSessionMarker();
         if (!restarted) {
@@ -1710,6 +1690,10 @@ async function deactivateAll() {
       }
       clearSessionMarker();
       windowsRouteState = "inactive";
+    }).catch((error) => {
+      // Sem isto a tela ficava presa em "Iniciando túnel…", com o botao desabilitado.
+      if (windowsRouteState === "preparing") windowsRouteState = "recovery_required";
+      throw error;
     });
     return;
   }
@@ -1741,11 +1725,6 @@ async function getStatusAsync(options: WindowsDiscoveryReadOptions = { allowStal
 // Linux: delega para o script standalone (POSIX). A GUI e uma casca: quem decide
 // tudo (deteccao, flatpak, sudo, injecao) e o script, e a GUI mostra o progresso.
 // ---------------------------------------------------------------------------
-
-// Flavours (discord/vesktop/equibop/legcord) achados na ultima varredura Linux —
-// exposto no report para mostrar na hora se um cliente paralelo foi visto.
-let ultimosFlavoursLinux = "";
-let ultimosGraficosLinux = "";
 
 // Handshake/trafego do tunel WireGuard no Linux: le do `--status --json` do script (que ja
 // roda elevado quando precisa), nao de um execSync direto na GUI, que normalmente nao tem
@@ -2659,10 +2638,6 @@ function linuxStatus(): Promise<string> {
       try {
         const data = JSON.parse(stdout);
         const discords = Array.isArray(data?.discords) ? data.discords : [];
-        if (data?.graphics && typeof data.graphics === "object") {
-          const g = data.graphics as Record<string, unknown>;
-          ultimosGraficosLinux = `backend=${String(g.backend ?? "?")} wayland=${String(g.waylandDisplay ?? "")} session=${String(g.sessionType ?? "")} portal=${String(g.portal ?? "?")}`;
-        }
         const netnsAtivo = data?.netns === true;
         const anyRunning = discords.some((d: { running?: string; inNamespace?: string }) => d.running === "sim" && (!netnsAtivo || d.inNamespace === "sim"));
         const status = discords.length === 0 ? "NOT_FOUND" : (netnsAtivo && anyRunning ? "ACTIVE" : "INACTIVE");
@@ -2679,16 +2654,14 @@ function linuxStatus(): Promise<string> {
             if (!t || /^(GoLiveBypass standalone|Go Live e camera de volta|CachyOS|Ubuntu|Arch|Fedora|Debian)/.test(t)) continue;
             discordscan.scriptTrace(t);
           }
-          const flavours = new Set<string>();
           for (const d of discords) {
             if (typeof d?.path !== "string") continue;
             const extras: { flavour?: string; detected_by?: string; flatpak_id?: string } = {};
-            if (typeof d.flavour === "string") { extras.flavour = d.flavour; flavours.add(d.flavour); }
+            if (typeof d.flavour === "string") extras.flavour = d.flavour;
             if (typeof d.detected_by === "string") extras.detected_by = d.detected_by;
             if (typeof d.flatpak_id === "string") extras.flatpak_id = d.flatpak_id;
             discordscan.scriptInstall(d.path, String(d.state ?? "?"), extras);
           }
-          ultimosFlavoursLinux = [...flavours].join(",");
           discordscan.scriptStatus(code, true);
         }
         return status;
@@ -3436,13 +3409,17 @@ ipcMain.handle("deactivate", async (event) => {
   // preserva a intencao para o proximo login do Windows.
   cancelStartupBypassRestore();
   updateSharedSettings({ autoInject: false });
-  if (IS_LINUX) {
-    await withWireSockLifecycle("desativar-linux", () => linuxDeactivate(() => {}));
-  } else {
-    await deactivateAll();
+  try {
+    if (IS_LINUX) {
+      await withWireSockLifecycle("desativar-linux", () => linuxDeactivate(() => {}));
+    } else {
+      await deactivateAll();
+    }
+  } finally {
+    // Vale tambem quando algo falha: a escolha foi desligar, e a VPN nao pode voltar no proximo login.
+    persistBypassEnabled(false);
+    refreshTray().catch(() => {});
   }
-  persistBypassEnabled(false);
-  refreshTray().catch(() => {});
 });
 // Janela compacta: abre na largura minima (coluna vertical) e trava o tamanho. Vale na hora.
 ipcMain.handle("get-compact-window", () => readSharedSettings().janelaCompacta === true);
@@ -3682,6 +3659,26 @@ function readSharedSettings(): Record<string, unknown> {
   }
 }
 
+// Base do merge da gravacao. So arquivo ausente vira vazio: tratar qualquer falha de leitura
+// como {} fazia a proxima gravacao apagar conta, pais e preferencias.
+function settingsParaGravar(file: string): Record<string, unknown> {
+  let bruto: string;
+  try {
+    bruto = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
+  }
+  try {
+    return JSON.parse(bruto);
+  } catch {
+    const copia = `${file}.corrompido`;
+    fs.copyFileSync(file, copia);
+    logger.warn("settings", "settings.json invalido; guardei uma copia antes de regravar", { copia });
+    return {};
+  }
+}
+
 // Escrita por merge no settings.json compartilhado, atomica (tmp + rename). TODAS as
 // preferencias da GUI que vivem nesse arquivo passam por aqui: um escritor parcial
 // (que gravasse o arquivo com uma chave so) apagava a routeMode e o runtime nascia
@@ -3693,7 +3690,7 @@ function updateSharedSettings(patch: Record<string, unknown>): boolean {
     const file = path.join(dir, "settings.json");
     // O runtime Linux le este arquivo e Windows/mac leem a copia injetada.
     // A preferencia legada false nunca pode voltar a desligar a recuperacao.
-    const novo = { ...readSharedSettings(), ...patch, routeMode: "wireguard", autoRevive: true } as Record<string, unknown>;
+    const novo = { ...settingsParaGravar(file), ...patch, routeMode: "wireguard", autoRevive: true } as Record<string, unknown>;
     // PAC/SOCKS/Tor era estado exclusivo do mecanismo removido. A migracao
     // preserva a conta Proton, o .conf e as preferencias da aplicacao.
     delete novo.proxy;
@@ -3880,249 +3877,7 @@ ipcMain.handle("set-update-channel", async (_event, canal: unknown) => {
 
 ipcMain.handle("apply-pending-update", async () => applyPendingUpdate());
 
-// ------------------------------------------------------------------ teste de proxy (Personalizado / VPS)
-// A mesma pergunta do Tor: esta saida abre tunel ate o gateway? Sem isto a pessoa cola um
-// endereco errado, ativa o bypass e o Discord fica carregando sem saber por que.
-
-const PROXY_URL_RE =
-  /^(socks5|socks4|http|https):\/\/(?:(.+)@)?([^:/?#\s@]+):(\d{1,5})(?:-(\d{1,5}))?$/i;
-
-function parseProxyUrl(value: string): {
-  scheme: string;
-  user: string;
-  pass: string;
-  host: string;
-  port: number;
-} | null {
-  const match = PROXY_URL_RE.exec(String(value).trim());
-  if (!match) return null;
-  const portStart = Number(match[4]);
-  if (portStart < 1 || portStart > 65535) return null;
-
-  // Range de portas multiplexado (ex.: 10000-10050): sorteia uma pra testar, igual ao
-  // parseProxy do standalone -- o teste e so uma amostra da saida, nao precisa das 50 portas.
-  let port = portStart;
-  if (match[5] !== undefined) {
-    const portEnd = Number(match[5]);
-    if (portEnd >= portStart && portEnd <= 65535) {
-      port = Math.floor(Math.random() * (portEnd - portStart + 1)) + portStart;
-    }
-  }
-
-  const credentials = match[2] ?? "";
-  const split = credentials.indexOf(":");
-  const decode = (raw: string) => {
-    try {
-      return decodeURIComponent(raw);
-    } catch {
-      return raw;
-    }
-  };
-
-  return {
-    scheme: match[1].toLowerCase(),
-    user: credentials === "" ? "" : decode(split < 0 ? credentials : credentials.slice(0, split)),
-    pass: credentials === "" || split < 0 ? "" : decode(credentials.slice(split + 1)),
-    host: match[3],
-    port,
-  };
-}
-
-function openSocks5Tunnel(
-  proxyHost: string,
-  proxyPort: number,
-  user: string,
-  pass: string,
-  destHost: string,
-  destPort: number,
-  timeoutMs = 12_000,
-): Promise<import("net").Socket | null> {
-  return new Promise((resolve) => {
-    const net = require("net") as typeof import("net");
-    const s = net.connect({ host: proxyHost, port: proxyPort });
-    let etapa: "saudacao" | "auth" | "resposta" = "saudacao";
-    let buf = Buffer.alloc(0);
-    let settled = false;
-
-    const fim = (sock: import("net").Socket | null) => {
-      if (settled) return;
-      settled = true;
-      s.setTimeout(0);
-      s.removeAllListeners();
-      if (sock === null) s.destroy();
-      resolve(sock);
-    };
-
-    const enviarConnect = () => {
-      buf = Buffer.alloc(0);
-      const alvo = Buffer.from(destHost, "utf8");
-      s.write(
-        Buffer.concat([
-          Buffer.from([0x05, 0x01, 0x00, 0x03, alvo.length]),
-          alvo,
-          Buffer.from([(destPort >> 8) & 0xff, destPort & 0xff]),
-        ]),
-      );
-      etapa = "resposta";
-    };
-
-    s.setTimeout(timeoutMs, () => fim(null));
-    s.on("error", () => fim(null));
-    s.on("close", () => {
-      if (!settled) fim(null);
-    });
-
-    s.on("connect", () => {
-      if (user === "") s.write(Buffer.from([0x05, 0x01, 0x00]));
-      else s.write(Buffer.from([0x05, 0x02, 0x00, 0x02]));
-    });
-
-    s.on("data", (chunk: Buffer) => {
-      buf = Buffer.concat([buf, chunk]);
-
-      if (etapa === "saudacao") {
-        if (buf.length < 2) return;
-        if (buf[0] !== 0x05) return fim(null);
-        const metodo = buf[1];
-        buf = buf.subarray(2);
-
-        if (metodo === 0x02) {
-          const u = Buffer.from(user, "utf8");
-          const p = Buffer.from(pass, "utf8");
-          if (u.length > 255 || p.length > 255) return fim(null);
-          etapa = "auth";
-          s.write(
-            Buffer.concat([
-              Buffer.from([0x01, u.length]),
-              u,
-              Buffer.from([p.length]),
-              p,
-            ]),
-          );
-          return;
-        }
-        if (metodo !== 0x00) return fim(null);
-        enviarConnect();
-        return;
-      }
-
-      if (etapa === "auth") {
-        if (buf.length < 2) return;
-        if (buf[1] !== 0x00) return fim(null);
-        buf = buf.subarray(2);
-        enviarConnect();
-        return;
-      }
-
-      if (etapa === "resposta") {
-        // VER REP RSV ATYP + ADDR + PORT
-        if (buf.length < 4) return;
-        if (buf[0] !== 0x05 || buf[1] !== 0x00) return fim(null);
-        const atyp = buf[3];
-        let headerLen = 4;
-        if (atyp === 0x01) headerLen = 10;
-        else if (atyp === 0x03) {
-          if (buf.length < 5) return;
-          headerLen = 5 + buf[4] + 2;
-        } else if (atyp === 0x04) headerLen = 22;
-        else return fim(null);
-        if (buf.length < headerLen) return;
-        const leftover = buf.subarray(headerLen);
-        if (leftover.length > 0) s.unshift(leftover);
-        fim(s);
-      }
-    });
-  });
-}
-
-function readHttpOverTls(
-  socket: import("net").Socket,
-  host: string,
-  reqPath: string,
-  timeoutMs = 10_000,
-): Promise<string | null> {
-  return new Promise((resolve) => {
-    const tls = require("tls") as typeof import("tls");
-    let body = "";
-    let settled = false;
-    const fim = (v: string | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        tlsSock.destroy();
-      } catch {
-        /* ignore */
-      }
-      resolve(v);
-    };
-
-    const timer = setTimeout(() => fim(null), timeoutMs);
-    const tlsSock = tls.connect({ socket, servername: host, host }, () => {
-      tlsSock.write(
-        `GET ${reqPath} HTTP/1.1\r\nHost: ${host}\r\nAccept: */*\r\nConnection: close\r\n\r\n`,
-      );
-    });
-    tlsSock.setEncoding("latin1");
-    tlsSock.on("error", () => fim(null));
-    tlsSock.on("data", (chunk: string) => {
-      body += chunk;
-      if (body.length > 65536) fim(body);
-    });
-    tlsSock.on("end", () => fim(body || null));
-  });
-}
-
-async function exitCountryViaSocks(
-  proxyHost: string,
-  proxyPort: number,
-  user: string,
-  pass: string,
-): Promise<string | null> {
-  // Mesma estrategia do bypass: Cloudflare /cdn-cgi/trace, fallback ipwho.is (Tor = loc=T1).
-  const geoHost = "cloudflare.com";
-  const sock = await openSocks5Tunnel(proxyHost, proxyPort, user, pass, geoHost, 443, 10_000);
-  if (sock) {
-    const response = await readHttpOverTls(sock, geoHost, "/cdn-cgi/trace");
-    sock.destroy();
-    const match = response ? /^loc=([A-Z]{2})/m.exec(response) : null;
-    if (match && match[1] !== "T1") return match[1];
-  }
-
-  try {
-    const fallbackHost = "ipwho.is";
-    const fb = await openSocks5Tunnel(
-      proxyHost,
-      proxyPort,
-      user,
-      pass,
-      fallbackHost,
-      443,
-      10_000,
-    );
-    if (fb) {
-      const json = await readHttpOverTls(fb, fallbackHost, "/?fields=country_code");
-      fb.destroy();
-      const iso = json ? /"country_code"\s*:\s*"([A-Z]{2})"/.exec(json) : null;
-      if (iso) return iso[1];
-    }
-  } catch {
-    /* sem pais */
-  }
-  return null;
-}
-
-ipcMain.handle("test-proxy", async () => {
-  // Canal mantido apenas para clientes antigos: nunca abre SOCKS nem inicia Tor.
-  return { ok: false, error: "Proxy foi removida. Use uma configuração WireGuard." };
-});
-
 // ------------------------------------------------------------------ diagnostico / modo dev
-const ISSUE_REPO = "PgLESv/GoLiveBypass";
-// A label "gui" precisa existir no repo (criar uma vez no GitHub). Sem ela o form ainda abre;
-// a API de reports usa ISSUE_LABELS no servidor.
-const ISSUE_LABELS = ["bug", "gui"];
-
 function logFilePath() {
   return path.join(settingsDir(), "golivebypass.log");
 }
@@ -5036,6 +4791,10 @@ ipcMain.handle("optimize-proton-route", async (event, options?: ProtonOptimizati
             await linuxDeactivate(() => {}, linuxRouteFallback);
           }
         } catch (error) {
+          if (windowsRouteState === "preparing") {
+            windowsRouteState = "recovery_required";
+            refreshWindowStatus();
+          }
           return { success: false, error: `Não foi possível preparar a medição: ${String((error as Error)?.message ?? error)}` };
         }
       }

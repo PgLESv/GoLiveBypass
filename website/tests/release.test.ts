@@ -17,6 +17,12 @@ describe('release catalog', () => {
     expect(downloads.windowsGui).toContain('/releases/download/v2.1.16/')
   })
 
+  it('sem API configurada, só oferece arquivos publicados pelo fork', () => {
+    const { 'mac-dmg': mac, ...demais } = fallbackReleaseCatalog.assets
+    expect(mac).toBeUndefined()
+    for (const asset of Object.values(demais)) expect(asset?.url).toMatch(/^https:\/\/github\.com\/PgLESv\/GoLiveBypass\/releases\/download\//)
+  })
+
   it('monta os endpoints do catálogo e dos aliases', () => {
     expect(releaseApiCatalogUrl('https://api.example/bugs/')).toBe('https://api.example/bugs/v1/releases/latest')
     expect(releaseApiDownloadUrl('https://api.example/bugs', 'windows')).toBe(

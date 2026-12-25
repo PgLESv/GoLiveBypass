@@ -22,7 +22,7 @@ Quando a preparação inicia o túnel, o renderer retoma o gateway preservando a
 | Área | Onde começar |
 | --- | --- |
 | GUI Electron/TypeScript/Vite | `golive-gui/package.json`, `golive-gui/electron/main.ts` |
-| WireSock Windows e prova de rota | `golive-gui/electron/wiresock.ts`, `route-proof.ts`, `discord-scope-proof.ts` no mesmo diretório |
+| WireSock Windows e prova de rota | `golive-gui/electron/wiresock.ts`, `wiresock-service.ts` no mesmo diretório |
 | Linux e standalone | `golive-gui/electron/linux-helper.ts`, `standalone/golivebypass-standalone.sh` |
 | Proton e geração de perfil | `golive-gui/electron/proton.ts`, `tools/proton-confgen/` |
 | Plugin Vencord/Equicord WireGuard | `goLiveBypass/vpn-controller.ts`, `vpn-windows.ts`, `vpn-linux.ts`, `vpn-proton.ts`, `native.ts`; instaladores em `installer/` |
@@ -37,11 +37,13 @@ Quando a preparação inicia o túnel, o renderer retoma o gateway preservando a
 - No Linux, o device WireGuard tem dois modos: módulo do kernel quando disponível e `wireguard-go` (usuário, empacotado no AppImage por `npm run build:wireguard-go`) quando o kernel em execução está sem a árvore de módulos. O modo de usuário exige `/dev/net/tun` com o driver `tun` e mantém o mesmo namespace, `wg`/socket UAPI e ciclo de vida (pidfile + log); nada é carregado no kernel do host. O plugin Vencord/Equicord não compartilha esse motor.
 - O plugin Vencord/Equicord tem transporte WireGuard/WireSock autônomo, Windows x64 e Linux x64, com estado em `GoLiveBypass/plugin-vpn`; não depende da GUI, não compartilha estado do standalone e recusa assumir ou parar um WireSock externo. A migração do plugin não autoriza alterações no standalone.
 - Os instaladores do plugin (`installer/*`) entregam o **zip da release**, com SHA-256 publicado conferido antes de extrair — não as fontes soltas da `main`, que pode estar atrás da tag da linha beta. `--plugin-source` e um checkout ao lado do script continuam vindo do disco. A linha é **beta**: os dois instaladores avisam isso e convidam a reportar bug. O standalone segue pausado por bloqueio próprio em `standalone/`.
-- `golive-gui/electron/bypass.ts` é gerado de `standalone/golivebypass.js`: nunca editar à mão. Após alterar a fonte, execute `npm run sync-bypass` em `golive-gui/`.
+- **Removidos no fork; não reintroduzir ao mesclar o upstream** (conflitos modify/delete resolvem-se com `git rm`): em `golive-gui/electron/`, `bypass.ts`, `update-pulse.ts`, `redact.ts`, `issue-url.ts`, `route-diagnostics.ts` e `discord-scope-proof.ts`, com seus testes; `golive-gui/scripts/sync-bypass.mjs`; `tests/test-redaction-parity.mjs`; o relato de bug da GUI. A GUI e o site não se conectam a `golivebypass.dev`, que só serve as releases do original.
+- **Segredos nunca vão na linha de comando nem no log.** Senha, 2FA e token Proton entram no helper por `-stdin-secrets`. Nenhum perfil ou chave WireGuard fica no código.
+- **Script PowerShell que roda elevado passa por `elevatedPowerShellFileArgs`**, que confere o SHA-256 do conteúdo antes de executar. Não volte a elevar com `-File` direto do diretório temporário.
 - Em mudanças de estabilidade, timeouts, probes ou troca de saída, avalie GUI, standalone e plugin. Porte o comportamento onde aplicável; documente lacunas no `CHANGELOG.md`, sem copiar mecanicamente arquiteturas distintas.
 - Toda versão com sufixo de prerelease deve ser publicada como **prerelease**, nunca como latest. Canal estável não recebe beta nem downgrade. Consulte a skill de release antes de preparar/publicar versões.
 - **O fork `PgLESv/GoLiveBypass` não mantém o cliente macOS.** Ao mesclar o upstream, descarte `golive-gui-mac/`, `.github/workflows/release-macos.yml`, `.github/workflows/macos-tests.yml` e o job `macos` de `.github/workflows/build-gui.yml` (conflitos modify/delete resolvem-se com `git rm`; arquivos novos do upstream nesses caminhos também saem). Partes macOS em arquivos compartilhados com o upstream (site, `api/`, `scripts/`, scripts `build:mac`/`publish:mac` de `golive-gui/package.json`, README) ficam como estão para não gerar conflito, e nenhuma release macOS é publicada pelo fork.
-- **No fork, "Desativar" no Windows derruba o WireSock na hora** e reinicia o Discord na rede normal. Não reintroduza a desativação adiada do upstream (`manterDiscordAberto`), que deixava a VPN rodando com a GUI em "inativo". O `WireSock Virtual Adapter` só fica habilitado enquanto há túnel (`wiresock-service.ts`).
+- **No fork, "Desativar" no Windows derruba o WireSock na hora** e reinicia o Discord na rede normal. Não reintroduza a desativação adiada do upstream (`manterDiscordAberto`), que deixava a VPN rodando com a GUI em "inativo". O `WireSock Virtual Adapter` só fica habilitado enquanto há túnel, inclusive quando o túnel cai sozinho (`wiresock-service.ts`).
 - Toda tag/release beta da produção deve partir de uma árvore que contenha o código do plugin compatível com a versão anterior suportada — **nunca de uma tag GUI-only**. Antes de subir `goLiveBypass-vencord.zip`, execute a regressão de archive/required files (`tests/test-plugin-update-archive.mjs`) e, **enquanto beta16 for suportada**, confirme `bug-report.ts` e `vpn-snapshot-worker.ts` no zip; valide também o SHA-256 publicado, `prerelease=true` e `latest=false`. Arquivo ausente **bloqueia** a publicação: corrija a árvore/artefato, nunca contorne relaxando o updater.
 - Diferencie fatos observados de hipóteses. Histórico de issues não substitui código atual ou reprodução; não atribua upload travado ao endpoint gratuito sem investigar.
 - **A fila de issues é o repositório de produção `bezumiya/GoLiveBypass`**, destino dos relatos da API (`GITHUB_REPO`). `pdl-clay/GoLiveBypass` é o fork de trabalho/teste: não tratar suas issues como fila de produto nem abrir, comentar ou fechar relatos lá. Investigação, comentário de causa/solução e fechamento acontecem na issue de `bezumiya/GoLiveBypass`; confira antes se o mesmo sintoma já tem issue aberta lá e referencie-a em vez de duplicar.
@@ -70,9 +72,9 @@ Execute a menor verificação que cubra o comportamento alterado. Confira os scr
 | Mudança | Comando e diretório |
 | --- | --- |
 | GUI/lógica TypeScript | `npm test -- tests/<arquivo>.test.ts` em `golive-gui/`; `npm test` para mudanças transversais |
-| Compilação da GUI | `npm run compile` em `golive-gui/` (inclui sync, helper Go, TypeScript e Vite) |
+| Compilação da GUI | `npm run compile` em `golive-gui/` (inclui helper Go, TypeScript e Vite) |
 | Tipos do processo principal (`electron/`) | `npm run typecheck:electron` em `golive-gui/` (o `tsc` padrão só cobre `src/`) |
-| Fonte do bypass legado | `npm run check-bypass` em `golive-gui/`, após sync, e regressões pertinentes de `tests/` |
+| Fonte do bypass legado | Regressões pertinentes de `tests/`, na raiz |
 | Shell standalone | `bash -n standalone/golivebypass-standalone.sh` na raiz, além do teste comportamental pertinente |
 | API Go | `go test ./...` em `api/` |
 | Helper Proton Go | `go test ./...` em `tools/proton-confgen/` |

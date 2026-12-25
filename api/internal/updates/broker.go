@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	MaxConnections        = 100
+	MaxConnections        = 1000 // o maxConns do proxy (deploy/openlitespeed-vhost.conf) precisa ser maior
 	MaxConnectionsPerIP   = 2
 	maxRememberedDelivery = 1024
 	deliveryRetention     = 24 * time.Hour

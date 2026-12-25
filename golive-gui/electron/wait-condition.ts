@@ -46,41 +46,6 @@ export function runningImageNames(tasklistCsv: string): Set<string> {
   return names;
 }
 
-// Chama onStopped uma unica vez quando a sonda confirmar "stopped" ("unknown" nao conta).
-// Retorna o cancelamento. Sem polling sobreposto: um tick lento nao empilha outro.
-export function whenProcessStops(
-  probe: ProcessProbe,
-  onStopped: () => void,
-  options: { intervalMs?: number; schedule?: (tick: () => Promise<void>) => () => void } = {},
-): () => void {
-  let done = false;
-  let busy = false;
-  const tick = async () => {
-    if (done || busy) return;
-    busy = true;
-    try {
-      if ((await probe()) === "stopped" && !done) {
-        done = true;
-        stop();
-        onStopped();
-      }
-    } catch {
-      // sonda falhou: tenta de novo no proximo tick
-    } finally {
-      busy = false;
-    }
-  };
-  const schedule = options.schedule ?? ((fn) => {
-    const timer = setInterval(() => void fn(), options.intervalMs ?? 5_000);
-    return () => clearInterval(timer);
-  });
-  const stop = schedule(tick);
-  return () => {
-    done = true;
-    stop();
-  };
-}
-
 // Guarda o resultado de `fn` por `ttlMs` (inclusive null/undefined, que e o caso caro de
 // "nao achei"). Excecao nao e guardada: a proxima chamada tenta de novo.
 export function memoizeWithTtl<T>(fn: () => T, ttlMs: number, now: () => number = Date.now): () => T {

@@ -38,14 +38,14 @@ onMounted(() => {
     <PageIntro
       eyebrow="BAIXAR O PROJETO"
       title="A release estável mais recente, sempre aqui."
-      description="A página consulta o catálogo GoLiveBypass e mantém os botões apontando para a versão estável atual. O fallback local existe apenas para a primeira renderização ou uma indisponibilidade temporária."
+      description="Os botões baixam direto da release estável publicada no GitHub."
     />
 
     <section id="gui" class="release-banner reveal reveal--first">
       <div class="release-banner__copy">
         <span class="release-banner__label"><span class="status-dot" aria-hidden="true"></span> Release estável · {{ releaseStateLabel }}</span>
         <h2>GoLiveBypass <code>v{{ catalog.version }}</code></h2>
-        <p>Canal stable. Os downloads usam aliases da API e resolvem o asset atual no momento do clique.</p>
+        <p>Canal stable. Os downloads saem direto da release no GitHub.</p>
       </div>
       <a class="text-link" :href="catalog.pageUrl" target="_blank" rel="noopener noreferrer">
         Ver release no GitHub
@@ -151,14 +151,6 @@ onMounted(() => {
           secondary-label="Ler instalação"
           secondary-href="/instalacao#legado"
         />
-      </div>
-    </section>
-
-    <section class="info-note reveal reveal--third">
-      <span class="icon-frame icon-frame--muted"><BaseIcon name="refresh" :size="18" /></span>
-      <div>
-        <strong>Sincronização automática</strong>
-        <p>A API consulta apenas a última release estável do GitHub, rejeita prereleases e guarda a última resposta válida por cinco minutos. Uma publicação estável invalida o cache pelo webhook.</p>
       </div>
     </section>
 

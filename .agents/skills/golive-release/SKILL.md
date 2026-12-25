@@ -27,11 +27,11 @@ Determine se o pedido é preparar, publicar ou diagnosticar uma release. Inspeci
 Leia só a referência do modo necessário: preparação simples usa este arquivo; publicação/aviso usa o procedimento operacional; incidentes antigos usam o histórico. Registre repo, commit, versão, canal e plataformas antes do build. Reutilize artefatos verificados desse mesmo código/versão; mudança de versão exige novo build. Alteração só documental não exige repetir build/testes de app.
 
 - Mantenha tag, versão e notas consistentes. Qualquer sufixo de prerelease exige `canal=beta` e publicação como prerelease; versão estável usa `canal=stable`. Recuse combinações inconsistentes antes do disparo. As condições atuais do workflow dependem do input: não há garantia automática de que uma tag beta receba o canal certo.
-- Confira o script de build antes de executá-lo. `npm run compile` na GUI gera o bypass embutido e compila o helper Go; exige os toolchains correspondentes. Use `build:*` com `--publish never` para produzir artefatos locais. `publish:*` publica de verdade e não é verificação local.
+- Confira o script de build antes de executá-lo. `npm run compile` na GUI compila o helper Go; exige os toolchains correspondentes. Use `build:*` com `--publish never` para produzir artefatos locais. `publish:*` publica de verdade e não é verificação local.
 - Preserve no canal beta a exclusão dos jobs macOS e release-assets conforme o workflow, evitando oferecer assets beta ao updater do plugin.
 - Para mudanças no updater, valide seleção semver, opt-in beta e ausência de downgrade. Windows usa updater portable próprio; Linux usa electron-updater; confira o suporte atual de macOS antes de prometer atualização automática.
 - Compatibilidade com clientes antigos: somente a GUI pode usar `GoLiveBypass-*.exe` nos assets. Helpers Windows usam `proton-confgen-<versão>-win-x64.exe`, conforme o manifesto. Teste a seleção antiga por prefixo/extensão com o helper antes da GUI; validar apenas o seletor novo não protege a migração. Não aceite pendências antigas apenas pelo hash: confira identidade e estrutura portable antes de aplicar, e preserve `.old` até o boot da nova GUI.
-- Execute testes afetados, confira sincronização com `npm run check-bypass` e registre limitações de plataforma. Não transforme toda preparação em um teste completo com VM: dimensione a validação às mudanças e ao pedido.
+- Execute testes afetados e registre limitações de plataforma. Não transforme toda preparação em um teste completo com VM: dimensione a validação às mudanças e ao pedido.
 
 ## Publicar quando autorizado
 

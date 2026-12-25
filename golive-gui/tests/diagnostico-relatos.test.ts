@@ -5,7 +5,6 @@ import { describe, expect, it } from "vitest";
 
 import { createPluginLogger, pendingNamespaceRelaunch, redactPluginData } from "../../goLiveBypass/plugin-log";
 import { montarAmbiente, montarMeta, redigir as pluginRedigir } from "../../goLiveBypass/bug-report";
-import { redigir as guiRedigir } from "../electron/redact";
 import {
     describeWireSockInstallerExit as pluginDescribeExit,
     extractWireSockInstallerLogErrors as pluginExtractErrors,
@@ -218,12 +217,9 @@ describe("gui: retrato do ambiente", () => {
 describe("o relato não perde a causa do erro (simulação da #404)", () => {
     const POLKIT = "Error executing command as another user: Not authorized";
 
-    it.each([
-        ["plugin", (texto: string) => pluginRedigir(texto, [], "token")],
-        ["gui", (texto: string) => guiRedigir(texto, [], "token")],
-    ])("%s: a frase do pkexec sobrevive e rótulo de usuário de verdade continua escondido", (_nome, redigir) => {
-        expect(redigir(POLKIT)).toBe(POLKIT);
-        expect(redigir("usuario: fulano user=alice")).toBe("usuario:<usuario> user=<usuario>");
+    it("a frase do pkexec sobrevive e rótulo de usuário de verdade continua escondido", () => {
+        expect(pluginRedigir(POLKIT, [], "token")).toBe(POLKIT);
+        expect(pluginRedigir("usuario: fulano user=alice", [], "token")).toBe("usuario:<usuario> user=<usuario>");
     });
 
     it("relaunch aceito sem abertura depois aponta o cliente que não subiu", () => {

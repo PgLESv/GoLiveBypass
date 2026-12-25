@@ -132,12 +132,10 @@ release.
 
 | Script | O que roda |
 |---|---|
-| `npm run compile` | `sync-bypass` + `build:proton` + `tsc` + `vite build` — compila sem empacotar |
+| `npm run compile` | `build:proton` + `tsc` + `vite build` — compila sem empacotar |
 | `npm run build:linux` | `compile` + `electron-builder --linux AppImage` |
 | `npm run build:win` | `compile` + `electron-builder --win --x64` (caminho validado: um host Windows, como no CI) |
 | `npm run build:proton` | compila o helper Proton para Linux x64 **e** Windows x64 e grava `build/proton-confgen-manifest.json` com os SHA-256 |
-| `npm run sync-bypass` | regenera `golive-gui/electron/bypass.ts` a partir de `standalone/golivebypass.js` |
-| `npm run check-bypass` | confere que a cópia gerada continua idêntica ao standalone (não escreve nada) |
 
 A referência de versões do projeto é o CI (`.github/workflows/build-gui.yml`): Node 22 e o Go lido do
 `tools/proton-confgen/go.mod`. O empacotamento não pede ferramenta nenhuma do host — o
@@ -175,7 +173,6 @@ distro. A lista é a mesma em todo lugar: `wireguard-tools`, `iproute2`, `curl` 
 ### Validar a árvore depois de mexer no código
 
 ```sh
-npm run check-bypass            # o bypass.ts gerado continua igual ao standalone?
 npm test                        # vitest (o CI roda a suíte antes de publicar)
 ```
 

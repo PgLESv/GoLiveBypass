@@ -20,7 +20,6 @@ vi.mock("../electron/updater-replace", async (importOriginal) => {
     spawnWindowsUpdateHelper: state.spawn,
   };
 });
-vi.mock("../electron/update-pulse", () => ({ UPDATE_STREAM_URL: "", createUpdatePulseClient: () => ({ start() {}, stop() {} }) }));
 vi.mock("https", () => ({ request: (url: unknown, options: unknown, callback?: (res: unknown) => void) => {
   const cb = (typeof options === "function" ? options : callback) as (res: unknown) => void;
   const req = new EventEmitter() as EventEmitter & { end(): void; setTimeout(): void };

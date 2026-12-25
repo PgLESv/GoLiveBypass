@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { elevatedPowerShellFileArgs, wireSockCleanupScript, wireSockDirectScript, wireSockServiceScript } from "../electron/wiresock-service";
+import { wireSockCleanupScript, wireSockDirectScript, wireSockServiceScript } from "../electron/wiresock-service";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { classifyWireSockActivationFailure, classifyWireSockDirectResult, findWireSockInKnownRoots, formatAllowedApps, hasWireSockAdapterTrafficIncrease, mayUseServiceCompatibility, parseWireSockCliExternalAddress, parseWireSockCliStatus, readWireSockResult, scQueryShowsRunning, unwrapPowerShellErrorStream, verifyWindowsNetworkStable, wireSockDriverQueryShowsInstalled, wireSockExecError, wireSockInstallerExitKind, wireSockSearchRoots } from "../electron/wiresock";
+import { ensureWireGuardConf, classifyWireSockActivationFailure, classifyWireSockDirectResult, findWireSockInKnownRoots, formatAllowedApps, hasWireSockAdapterTrafficIncrease, mayUseServiceCompatibility, parseWireSockCliExternalAddress, parseWireSockCliStatus, readWireSockResult, scQueryShowsRunning, unwrapPowerShellErrorStream, verifyWindowsNetworkStable, wireSockDriverQueryShowsInstalled, wireSockExecError, wireSockInstallerExitKind, wireSockSearchRoots } from "../electron/wiresock";
 
 describe("WireSock no Windows", () => {
   it("preserva caminhos Unicode nos arquivos usados pelo Windows PowerShell 5.1", () => {
@@ -261,26 +261,19 @@ describe("WireSock no Windows", () => {
     expect(src).toContain('activationMode = "service"');
   });
 
-  it("eleva um arquivo temporário para não estourar o limite de argumentos do Windows", () => {
-    const args = elevatedPowerShellFileArgs("C:\\Users\\teste\\AppData\\Local\\Temp\\golive-wiresock\\activate-service.ps1");
-    expect(args).toHaveLength(4);
-    expect(args[2]).toBe("-EncodedCommand");
-    const decoded = Buffer.from(args[3], "base64").toString("utf16le");
-    expect(decoded).toContain("-File $scriptPath");
-    expect(decoded).toContain("-ExecutionPolicy Bypass -File $scriptPath");
-    expect(decoded).toContain("'-ExecutionPolicy','Bypass','-File'");
-    expect(decoded).toContain("Start-Process powershell.exe -Verb RunAs");
-    expect(decoded).not.toContain("GOLIVE_WIRESOCK_ERROR");
-  });
-
-  it("modo direto espera resultado proprio sem aguardar o worker de logs terminar", () => {
-    const args = elevatedPowerShellFileArgs("C:\\teste\\direct.ps1", "C:\\teste\\result.txt");
-    const decoded = Buffer.from(args[args.length - 1], "base64").toString("utf16le");
-    expect(decoded).toContain("Start-Process @launch");
-    expect(decoded).toContain("Test-Path -LiteralPath 'C:\\teste\\result.txt'");
-    expect(decoded).toContain("DIRECT_WORKER_TIMEOUT");
-    expect(decoded).not.toContain("-Wait");
-    expect(decoded).toContain("exit [int]$Matches[1]");
+  it("sem perfil, recusa: nao usa .conf achado em Downloads nem perfil embutido", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "glb-perfil-"));
+    const perfilDoUsuario = process.env.USERPROFILE;
+    try {
+      fs.mkdirSync(path.join(dir, "Downloads"));
+      fs.writeFileSync(path.join(dir, "Downloads", "wg-alheio.conf"), "[Interface]");
+      process.env.USERPROFILE = dir;
+      expect(() => ensureWireGuardConf(path.join(dir, "dados"))).toThrow(/Nenhum perfil WireGuard/);
+      expect(fs.existsSync(path.join(dir, "dados", "wireguard.conf"))).toBe(false);
+    } finally {
+      if (perfilDoUsuario === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = perfilDoUsuario;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("inclui o diretorio app do Discord para cobrir todos os subprocessos", () => {

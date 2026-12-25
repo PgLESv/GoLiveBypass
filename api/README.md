@@ -168,7 +168,7 @@ não relevantes e deliveries repetidas respondem `204`.
 ### `GET /v1/updates/stream`
 
 Stream público `text/event-stream`, sem token embutido no cliente. Mantém até
-100 conexões, com no máximo 2 por IP, envia heartbeat a cada 20 segundos e
+1000 conexões, com no máximo 2 por IP, envia heartbeat a cada 20 segundos e
 reentrega o último release para uma conexão nova. O evento contém somente tag,
 status de prerelease e data; o site e os clientes consultam o catálogo HTTP da
 API para obter assets e URLs.

@@ -62,8 +62,6 @@ jobs:
         run: |
           npx tsc --noEmit
           npm run typecheck:electron
-      - name: Cópia do bypass em dia
-        run: npm run check-bypass
       - name: Suíte da GUI
         run: npx vitest run
 

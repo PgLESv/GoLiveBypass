@@ -1,12 +1,10 @@
+import crypto from "crypto";
 import { wireSockOwnershipPowerShell } from "./wiresock-ownership";
 
 // O adaptador virtual do WireSock so fica habilitado enquanto ha tunel: ligado a toa, ele atrapalha
 // outras VPNs. Os dois trechos rodam em worker ja elevado e nunca derrubam a operacao principal.
 const ENABLE_VIRTUAL_ADAPTER = `try { Get-NetAdapter -InterfaceDescription 'WireSock Virtual Adapter*' -ErrorAction Stop | Where-Object { $_.Status -eq 'Disabled' } | Enable-NetAdapter -Confirm:$false -ErrorAction Stop } catch {}`;
-const DISABLE_VIRTUAL_ADAPTER = `try {
-    Get-NetAdapter -InterfaceDescription 'WireSock Virtual Adapter*' -ErrorAction Stop | Where-Object { $_.Status -ne 'Disabled' } | Disable-NetAdapter -Confirm:$false -ErrorAction Stop
-    $result.adapterDisabled = $true
-  } catch {}`;
+const DISABLE_VIRTUAL_ADAPTER = `Get-NetAdapter -InterfaceDescription 'WireSock Virtual Adapter*' -ErrorAction Stop | Where-Object { $_.Status -ne 'Disabled' } | Disable-NetAdapter -Confirm:$false -ErrorAction Stop`;
 
 // Encode PowerShell instead of interpolating paths into cmd.exe. Only the
 // exact GUI profile may authorize stopping or retargeting an existing service.
@@ -207,7 +205,14 @@ try {
 } catch {}
 # O tunel que este supervisor cuidava ja saiu (por exemplo, uma nova ativacao o trocou): nao ha nada
 # para parar, e parar "por perfil" agora poderia derrubar o tunel novo, que usa o mesmo perfil.
-if ($tunnelGone) { exit 0 }
+# O adaptador virtual so sai se, passados 10 s, nenhum outro WireSock tiver assumido.
+if ($tunnelGone) {
+  Start-Sleep -Seconds 10
+  if (-not (Get-Process -Name wiresock-client -ErrorAction SilentlyContinue)) {
+    try { ${DISABLE_VIRTUAL_ADAPTER} } catch {}
+  }
+  exit 0
+}
 ${wireSockStopAndReportPowerShell("($stopFlag + '.result')")}
 Remove-Item -LiteralPath $stopFlag -Force -ErrorAction SilentlyContinue
 exit 0`;
@@ -247,7 +252,10 @@ try {
   $final = Get-GoLiveWireSockOwnership
   $result.stopped = -not $final.active
   if ($final.active) { throw 'STOP_TIMEOUT: WireSock próprio ainda está em execução' }
-  ${DISABLE_VIRTUAL_ADAPTER}
+  try {
+    ${DISABLE_VIRTUAL_ADAPTER}
+    $result.adapterDisabled = $true
+  } catch {}
 } catch {
   $result.residual = @($_.Exception.Message)
   $result.stopped = $false
@@ -313,21 +321,26 @@ try {
 }
 
 /**
- * Runs a PowerShell file through UAC without copying the file contents into
- * an encoded command-line argument. Windows has a relatively small command
- * line limit; the WireSock service script is intentionally detailed enough
- * to exceed it when the script is nested in the elevation wrapper.
+ * Runs a PowerShell file through UAC. Windows has a relatively small command line limit and the
+ * scripts exceed it, so they stay on disk, where any program of the same user could swap them before
+ * the prompt is accepted. The elevated process therefore reads the file once, checks it against the
+ * SHA-256 of `script` (which travels on its own command line) and runs exactly the text it checked.
  */
-export function elevatedPowerShellFileArgs(scriptPath: string, resultPath?: string): string[] {
+export function elevatedPowerShellFileArgs(scriptPath: string, script: string, resultPath?: string): string[] {
   if (!scriptPath || /["\r\n\0]/.test(scriptPath) || (resultPath !== undefined && (!resultPath || /["\r\n\0]/.test(resultPath)))) throw new Error("Caminho do script PowerShell inválido");
   const literal = (value: string) => `'${value.replace(/'/g, "''")}'`;
+  const sha256 = crypto.createHash("sha256").update(script, "utf8").digest("hex");
+  // Sem aspas duplas: o texto inteiro vai entre elas na linha de comando do processo elevado.
+  const loader = `$b=[IO.File]::ReadAllBytes(${literal(scriptPath)}); ` +
+    `if([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-','') -ne '${sha256}'){ [Console]::Error.WriteLine('SCRIPT_ALTERADO: o script elevado mudou depois de gravado'); exit 1 }; ` +
+    `& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($b).TrimStart([char]0xFEFF))); exit 0`;
   // A worker redirecting a long-running child's output can stay alive with it.
   // For direct mode, wait for the explicit result, not for that worker to exit.
   if (resultPath) {
     const wrapper = `$ErrorActionPreference='Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-$launch = @{FilePath='powershell.exe'; WindowStyle='Hidden'; PassThru=$true; ArgumentList=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File', ('"' + ${literal(scriptPath)} + '"'))}
+$launch = @{FilePath='powershell.exe'; WindowStyle='Hidden'; PassThru=$true; ArgumentList=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command', ('"' + ${literal(loader)} + '"'))}
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { $launch.Verb = 'RunAs' }
 $worker = Start-Process @launch
 $deadline = (Get-Date).AddSeconds(100)
@@ -347,12 +360,12 @@ throw 'DIRECT_WORKER_TIMEOUT: sem resultado de ativacao'`;
   const wrapper = `$ErrorActionPreference='Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-$scriptPath = ${literal(scriptPath)}
+$loader = ${literal(loader)}
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-  & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath
+  & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $loader
   exit $LASTEXITCODE
 }
-$child = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File', ('"' + $scriptPath + '"'))
+$child = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command', ('"' + $loader + '"'))
 exit $child.ExitCode`;
   return ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(wrapper, "utf16le").toString("base64")];
 }

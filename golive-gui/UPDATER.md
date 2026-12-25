@@ -1,8 +1,8 @@
 # Auto-update do GoLiveBypass — guia do mantenedor
 
-O app recebe um **pulso SSE** da API Go quando uma release é publicada e então
-consulta as **releases do GitHub** (`api.github.com`) diretamente. A API não
-entrega executáveis nem digests: ela só acorda o updater. Este documento explica
+O app consulta as **releases do GitHub** (`api.github.com`) diretamente, no boot e
+de hora em hora. O aviso instantâneo (SSE) do upstream não é usado no fork: aquele
+servidor só anuncia as releases do repositório original. Este documento explica
 como configurar, publicar e testar — inclui o que é obrigatório para o
 auto-update funcionar em cada SO.
 
@@ -10,8 +10,8 @@ auto-update funcionar em cada SO.
 
 | SO | Mecanismo | Requisito |
 |----|-----------|-----------|
-| Windows | Updater **portable** próprio (`electron/updater.ts`): recebe o pulso, consulta a release, baixa e confere o `.exe`, deixa o update pendente e agenda a troca via `PORTABLE_EXECUTABLE_FILE` somente após o pedido de reinício | Nenhum (não precisa assinar) |
-| Linux | `electron-updater` nativo (AppImageUpdater) com **download diferencial** (blockMap), acordado pelo pulso | Nenhum |
+| Windows | Updater **portable** próprio (`electron/updater.ts`): consulta a release, baixa e confere o `.exe`, deixa o update pendente e agenda a troca via `PORTABLE_EXECUTABLE_FILE` somente após o pedido de reinício | Nenhum (não precisa assinar) |
+| Linux | `electron-updater` nativo (AppImageUpdater) com **download diferencial** (blockMap) | Nenhum |
 | macOS | **desligado por enquanto** — ver abaixo | **Obrigatório: app assinado** (sem assinatura o download falha) |
 
 O `publish` está configurado em `golive-gui/package.json`:
@@ -24,32 +24,6 @@ O `publish` está configurado em `golive-gui/package.json`:
   "releaseType": "release"
 }
 ```
-
-## API do pulso
-
-A GUI conecta em:
-
-```text
-https://bugs.golivebypass.dev/bugs/v1/updates/stream
-```
-
-O servidor mantém o SSE público com limite de 100 conexões, no máximo 2 por IP
-e heartbeat de 20 segundos. A conexão reconecta com backoff quando a API cai.
-O fallback continua existindo: a GUI consulta o updater no boot e uma vez por
-hora. Se o GitHub ainda não tiver propagado o asset na hora do webhook, há duas
-retentativas em 30 s e 120 s.
-
-No deploy da API, configure `GITHUB_WEBHOOK_SECRET` e o webhook do repositório:
-
-```text
-POST https://bugs.golivebypass.dev/bugs/v1/updates/github/webhook
-X-GitHub-Event: release
-```
-
-O webhook deve usar `application/json`, o mesmo segredo HMAC e somente o evento
-**Release**. A API aceita apenas `action=published`, `draft=false` e o
-`GITHUB_REPO` configurado. Consulte [api/deploy/README.md](../api/deploy/README.md)
-para o checklist do servidor.
 
 ## Publicar uma release (fluxo do CI)
 
@@ -111,11 +85,11 @@ O fluxo de atualização avisa antes de instalar:
 
 - **Linux**: o download corre em background; ao terminar, aparece um diálogo
   *"GoLiveBypass X.Y.Z foi baixada — Reiniciar agora?"* — só instala com o OK
-- **Windows portable**: ao receber o pulso, baixa e valida em background; ao
+- **Windows portable**: ao encontrar uma versão nova, baixa e valida em background; ao
   terminar, pergunta *"Reiniciar agora?"*. Se o usuário escolher **Depois** ou
   o app estiver apenas na bandeja, o arquivo fica guardado com seu digest e o
   item **Reiniciar para atualizar** aparece na bandeja. A preferência de
-  atualizações desliga o pulso e as consultas automáticas.
+  atualizações desliga as consultas automáticas.
 
 ## Teste E2E (procedimento validado)
 
@@ -161,7 +135,7 @@ npm run build:win          # ou publish:win com GH_TOKEN
 gh release create v1.1.5-test --repo SEU_FORK/GoLiveBypass \
   dist-app/GoLiveBypass.exe dist-app/latest.yml
 
-# 3. Roda o exe antigo (1.0.0); o webhook acorda a consulta, ele baixa/confere,
+# 3. Roda o exe antigo (1.0.0); ele consulta, baixa/confere,
 #    pergunta "Reiniciar agora?", encerra o processo, troca o exe pelo helper
 #    externo e reabre. Escolha "Depois" e confira o item da bandeja.
 #    a versão nova

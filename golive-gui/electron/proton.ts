@@ -114,6 +114,8 @@ export function ensureProtonConfgen(installDir: string): Promise<string> {
 
 export interface RunConfgenOptions {
   args: string[];
+  /** Entrada privada do helper (-stdin-secrets). */
+  stdin?: string;
   timeoutMs?: number;
   exePath?: string;
   signal?: AbortSignal;
@@ -186,8 +188,8 @@ function abortError(): Error {
 function safeConfgenArgs(args: string[]): string {
   return args.map((arg, index) => {
     const previous = args[index - 1] || '';
-    if (/^-?(?:password|2fa|hv-token|session-file)$/i.test(previous)) return '[redacted]';
-    if (/^-?username$/i.test(previous)) return '[account]';
+    if (/^-?(?:pass(?:word)?|2fa|hv-token|session-file)$/i.test(previous)) return '[redacted]';
+    if (/^-?user(?:name)?$/i.test(previous)) return '[account]';
     return logger.clipLogText(arg, 160);
   }).join(' ');
 }
@@ -314,6 +316,12 @@ export function runConfgen(options: RunConfgenOptions): Promise<{ code: number |
 
     const abort = () => { aborted = true; killAndWait(abortError()); };
     options.signal?.addEventListener('abort', abort, { once: true });
+
+    if (options.stdin !== undefined) {
+      // EPIPE: o helper saiu antes de ler. O motivo vem no codigo de saida e no stderr.
+      child.stdin.on('error', () => {});
+      child.stdin.end(options.stdin, 'utf8');
+    }
 
     child.stdout.on('data', (d: Buffer) => {
       stdout += d.toString();
@@ -742,14 +750,17 @@ export async function loginProton(
   }
   const sessionFile = getProtonSessionFile(installDir);
   const args = ['-login', '-user', username, '-install-dir', installDir, '-session-file', sessionFile, '-json'];
-  if (password) args.push('-pass', password);
-  if (twoFactorCode) args.push('-2fa', twoFactorCode);
-  if (humanVerificationToken) args.push('-hv-token', humanVerificationToken);
+  // A linha de comando e legivel por outros programas e vai para o log: os segredos vao pela entrada privada.
+  let stdin: string | undefined;
+  if (password) {
+    args.push('-stdin-secrets');
+    stdin = JSON.stringify({ password, twoFactorCode, humanVerificationToken });
+  }
 
-  logger.info('proton', 'iniciando login via proton-confgen', { usuario: username });
+  logger.info('proton', 'iniciando login via proton-confgen');
   let res: { code: number | null; stdout: string; stderr: string; json?: any };
   try {
-    res = await runConfgen({ args, timeoutMs: 25000, exePath });
+    res = await runConfgen({ args, stdin, timeoutMs: 25000, exePath });
   } catch (error) {
     const classified = classifyProtonError(error);
     logger.error('proton', 'falha ao iniciar proton-confgen', { codigo: classified.code, erro: error instanceof Error ? error.message : String(error) });
@@ -760,7 +771,7 @@ export async function loginProton(
     logger.info('proton', 'autenticação bem-sucedida', { planTitle: res.json.planTitle, tier: res.json.tier });
     const resolvedUsername = typeof res.json.username === 'string' && res.json.username.trim()
       ? res.json.username.trim()
-      : (getSavedSessionUsername(installDir) || username.trim());
+      : (await getSavedSessionUsername(installDir) || username.trim());
     return {
       success: true,
       username: resolvedUsername,

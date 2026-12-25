@@ -15,13 +15,12 @@ export function useRelease() {
   const hasLoaded = useState('release-has-loaded', () => false)
   const isLoading = useState('release-is-loading', () => false)
 
-  const apiBaseUrl = computed(() => {
-    const configured = runtimeConfig.public.releaseApiBaseUrl
-    return typeof configured === 'string' && configured.trim() ? configured.trim() : 'https://bugs.golivebypass.dev/bugs'
-  })
+  // Vazio por padrão: a API pública é do upstream e serviria as releases dele. Sem API, valem
+  // os links diretos da release do fork (data/release.ts).
+  const apiBaseUrl = computed(() => String(runtimeConfig.public.releaseApiBaseUrl ?? '').trim())
 
   const load = async () => {
-    if (isLoading.value || hasLoaded.value) return
+    if (!apiBaseUrl.value || isLoading.value || hasLoaded.value) return
     isLoading.value = true
     status.value = 'loading'
     try {
@@ -42,7 +41,8 @@ export function useRelease() {
     onMounted(load)
   }
 
-  const downloadUrl = (alias: ReleaseAlias) => releaseApiDownloadUrl(apiBaseUrl.value, alias)
+  const downloadUrl = (alias: ReleaseAlias) =>
+    apiBaseUrl.value ? releaseApiDownloadUrl(apiBaseUrl.value, alias) : catalog.value.assets[alias]?.url
   const asset = (alias: ReleaseAlias) => catalog.value.assets[alias]
 
   return {

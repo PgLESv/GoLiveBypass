@@ -77,7 +77,7 @@ describe("limpeza real da GUI preserva WireSock externo", () => {
         externalAlive = false;
       }
       const wrapper = file === "powershell.exe" ? Buffer.from(args.at(-1) ?? "", "base64").toString("utf16le") : "";
-      const workerPath = wrapper.match(/\$scriptPath = '([^']+)'/)?.[1];
+      const workerPath = wrapper.match(/ReadAllBytes\(''([^']+)''\)/)?.[1];
       if (workerPath) {
         const script = fs.readFileSync(workerPath, "utf8");
         const resultPath = script.match(/\[IO.File\]::WriteAllText\('([^']+)'/)?.[1];

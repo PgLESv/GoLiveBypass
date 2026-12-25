@@ -192,7 +192,7 @@ describe("failover: o netsh nao e repetido quando o adaptador ProTUN nao existe"
   const wiresock = fs.readFileSync(path.resolve(process.cwd(), "electron/wiresock.ts"), "utf8");
 
   it("lembra a ausencia por 30 s, mas so quando o chamador pede (a prontidao nao pede)", () => {
-    const fn = wiresock.slice(wiresock.indexOf("export async function getWireSockAdapterTrafficAsync"), wiresock.indexOf("function tunelConfirmado"));
+    const fn = wiresock.slice(wiresock.indexOf("export async function getWireSockAdapterTrafficAsync"), wiresock.indexOf("export function ensureWireGuardConf"));
     expect(fn).toContain("options.lembrarAusencia && Date.now() < adaptadorAusenteAte");
     expect(fn).toContain("adaptadorAusenteAte = Date.now() + 30_000");
     const sample = main.slice(main.indexOf("async function collectProtonFailoverSample"), main.indexOf("function stopProtonFailoverMonitor"));

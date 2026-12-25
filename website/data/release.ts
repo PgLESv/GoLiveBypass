@@ -121,13 +121,8 @@ export const fallbackReleaseCatalog: ReleaseCatalog = {
   publishedAt: '',
   pageUrl: githubReleasePageUrl,
   stale: false,
-  macos: {
-    tag: macRelease.tag,
-    version: macRelease.version,
-    publishedAt: '',
-    pageUrl: macRelease.pageUrl,
-  },
-  assets: fallbackAssets,
+  // O fork não publica o cliente macOS: sem este undefined o botão levaria a um 404.
+  assets: { ...fallbackAssets, 'mac-dmg': undefined },
 }
 
 export const downloads = {

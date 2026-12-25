@@ -54,6 +54,9 @@ type Catalog struct {
 	MacOS       *MacOSRelease    `json:"macos,omitempty"`
 }
 
+// staleRetry e quanto tempo o catalogo antigo vale depois de uma consulta que falhou.
+const staleRetry = 30 * time.Second
+
 type CatalogCache struct {
 	source Source
 	ttl    time.Duration
@@ -107,11 +110,16 @@ func (c *CatalogCache) Latest(ctx context.Context) (Catalog, error) {
 		err = buildErr
 	}
 
-	if catalog, ok := c.snapshot(); ok {
-		catalog.Stale = true
-		return catalog, nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.catalog == nil {
+		return Catalog{}, err
 	}
-	return Catalog{}, err
+	// Sem esta pausa, com o GitHub fora do ar cada visitante da fila repetiria a
+	// consulta de ate 10 s, um de cada vez.
+	c.catalog.Stale = true
+	c.expiresAt = c.now().Add(staleRetry)
+	return cloneCatalog(*c.catalog), nil
 }
 
 func (c *CatalogCache) Download(ctx context.Context, alias string) (string, error) {
@@ -229,15 +237,6 @@ func (c *CatalogCache) snapshotFresh() (Catalog, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.catalog == nil || !c.now().Before(c.expiresAt) {
-		return Catalog{}, false
-	}
-	return cloneCatalog(*c.catalog), true
-}
-
-func (c *CatalogCache) snapshot() (Catalog, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.catalog == nil {
 		return Catalog{}, false
 	}
 	return cloneCatalog(*c.catalog), true

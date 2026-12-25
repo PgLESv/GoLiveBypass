@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { settlesWithin, memoizeWithTtl, trafficMonitorPlan, runningImageNames, tasklistHasProcess, waitForCondition, waitForProcessRunning, waitForProcessStopped, whenProcessStops } from "../electron/wait-condition";
+import { settlesWithin, memoizeWithTtl, trafficMonitorPlan, runningImageNames, tasklistHasProcess, waitForCondition, waitForProcessRunning, waitForProcessStopped } from "../electron/wait-condition";
 
 describe("espera de lifecycle", () => {
   it("retorna assim que o recurso encerra", async () => {
@@ -71,34 +71,6 @@ describe("espera de lifecycle", () => {
     expect(names.has("discordhelper.exe")).toBe(true);
     expect(names.has("discordcanary.exe")).toBe(false);
     expect(names.size).toBe(3);
-  });
-
-  it("dispara uma vez so quando o processo encerra, ignorando sondas falhas", async () => {
-    const states = ["running", "unknown", "running", "stopped", "stopped"] as const;
-    let i = 0;
-    const ticks: Array<() => Promise<void>> = [];
-    let fired = 0;
-    const cancel = whenProcessStops(async () => states[i++], () => { fired++; }, {
-      schedule: (tick) => { ticks.push(tick); return () => {}; },
-    });
-    for (let n = 0; n < 3; n++) await ticks[0]();
-    expect(fired).toBe(0);
-    await ticks[0]();
-    expect(fired).toBe(1);
-    await ticks[0]();
-    expect(fired).toBe(1);
-    cancel();
-  });
-
-  it("nao dispara depois de cancelado", async () => {
-    const ticks: Array<() => Promise<void>> = [];
-    let fired = 0;
-    const cancel = whenProcessStops(async () => "stopped", () => { fired++; }, {
-      schedule: (tick) => { ticks.push(tick); return () => {}; },
-    });
-    cancel();
-    await ticks[0]();
-    expect(fired).toBe(0);
   });
 
   it("tasklistHasProcess exige imagem E pid exatos na mesma linha do CSV", () => {

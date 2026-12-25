@@ -195,6 +195,35 @@ func TestCatalogCacheServesStaleFallback(t *testing.T) {
 	}
 }
 
+func TestCatalogCachePausesAfterFailure(t *testing.T) {
+	source := &fakeSource{release: validRelease()}
+	cache := NewCatalogCache(source, time.Minute)
+	now := time.Unix(100, 0)
+	cache.now = func() time.Time { return now }
+	if _, err := cache.Latest(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	source.err = errors.New("github fora do ar")
+	now = now.Add(2 * time.Minute)
+	for i := 0; i < 5; i++ {
+		catalog, err := cache.Latest(context.Background())
+		if err != nil || !catalog.Stale {
+			t.Fatalf("consulta %d = %+v, err = %v", i, catalog, err)
+		}
+	}
+	if source.calls != 2 {
+		t.Fatalf("GitHub foi consultado %d vezes, esperado 2 (inicial + 1 falha)", source.calls)
+	}
+
+	source.err = nil
+	now = now.Add(staleRetry)
+	catalog, err := cache.Latest(context.Background())
+	if err != nil || catalog.Stale || source.calls != 3 {
+		t.Fatalf("depois da pausa = %+v, err = %v, calls = %d", catalog, err, source.calls)
+	}
+}
+
 func TestCatalogDownloadOnlyAllowsKnownAliases(t *testing.T) {
 	source := &fakeSource{release: validRelease()}
 	cache := NewCatalogCache(source, time.Minute)

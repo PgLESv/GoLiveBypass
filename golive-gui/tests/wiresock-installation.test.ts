@@ -338,10 +338,11 @@ describe("ativação extraída do fluxo real", () => {
 
   // Contexto minimo da ativacao: o worker elevado falha com UAC cancelada, que e o caminho que os
   // testes exercitam. Cada chamada devolve um contexto novo para uma ativacao independente.
-  function criarCtx(estado: { eventos: Array<{ event: string; payload: Record<string, unknown> }>; elevados: number }) {
+  function criarCtx(estado: { eventos: Array<{ event: string; payload: Record<string, unknown> }>; elevados: number }, tmp: string) {
     return {
       fs, path, crypto,
-      os: { tmpdir: () => os.tmpdir() },
+      // Pasta privada: a ativacao apaga as golive-wiresock-* antigas do temporario.
+      os: { tmpdir: () => tmp },
       logger: {
         info: () => {},
         warn: () => {},
@@ -383,8 +384,8 @@ describe("ativação extraída do fluxo real", () => {
     const eventos: Array<{ event: string; payload: Record<string, unknown> }> = [];
     const estado = { eventos, elevados: 0 };
     try {
-      await expect(run(criarCtx(estado), installDir, conf, ["C:\\Apps\\Discord.exe"])).rejects.toThrow("WIRESOCK_PERMISSION");
-      await expect(run(criarCtx(estado), installDir, conf, ["C:\\Apps\\Discord.exe"])).rejects.not.toThrow(/perfil WireGuard/i);
+      await expect(run(criarCtx(estado, root), installDir, conf, ["C:\\Apps\\Discord.exe"])).rejects.toThrow("WIRESOCK_PERMISSION");
+      await expect(run(criarCtx(estado, root), installDir, conf, ["C:\\Apps\\Discord.exe"])).rejects.not.toThrow(/perfil WireGuard/i);
       expect(estado.elevados).toBe(2);
       const falha = eventos.find((evento) => evento.event === "activation.failed");
       expect(String(falha?.payload.detalhe)).toContain("cancelada pelo usuário");
@@ -394,7 +395,7 @@ describe("ativação extraída do fluxo real", () => {
     }
   });
 
-  it("ativação começa sem sinal de parada velho, mesmo quando nenhum supervisor vai existir", async () => {
+  it("ativação começa sem sinal de parada nem pasta temporária velhos, mesmo quando nenhum supervisor vai existir", async () => {
     const run = makeApply();
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "golive-aplicacao-"));
     const installDir = path.join(root, "dados");
@@ -405,12 +406,17 @@ describe("ativação extraída do fluxo real", () => {
     fs.mkdirSync(installDir, { recursive: true });
     fs.writeFileSync(flag, "stop");
     fs.writeFileSync(flag + ".result", JSON.stringify({ stopped: true, attempts: 1 }));
+    const velha = path.join(root, "golive-wiresock-velha");
+    const alheia = path.join(root, "outra-pasta");
+    for (const pasta of [velha, alheia]) { fs.mkdirSync(pasta); fs.writeFileSync(path.join(pasta, "arquivo.txt"), "x"); }
     const estado = { eventos: [], elevados: 0 };
     try {
-      await expect(run(criarCtx(estado), installDir, conf, ["C:\\Apps\\Discord.exe"])).rejects.toThrow("WIRESOCK_PERMISSION");
+      await expect(run(criarCtx(estado, root), installDir, conf, ["C:\\Apps\\Discord.exe"])).rejects.toThrow("WIRESOCK_PERMISSION");
       expect(estado.elevados).toBe(1);
       expect(fs.existsSync(flag)).toBe(false);
       expect(fs.existsSync(flag + ".result")).toBe(false);
+      expect(fs.existsSync(velha)).toBe(false);
+      expect(fs.existsSync(path.join(alheia, "arquivo.txt"))).toBe(true);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

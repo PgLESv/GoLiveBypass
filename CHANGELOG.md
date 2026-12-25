@@ -4,6 +4,31 @@ Todas as mudanças notáveis deste projeto são documentadas aqui. O formato seg
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e o versionamento
 segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
+## [Unreleased]
+
+### Segurança
+
+- **Senha da Proton fora do log e da linha de comando.** O login passava a senha como argumento do helper, visível para outros programas, e o `gui.log` a gravava em texto puro. Agora senha, código 2FA e token do CAPTCHA vão por stdin, e usuário e senha são mascarados no log. Um `gui.log` antigo que registrou um login pode conter a senha: não o compartilhe.
+- **Windows:** o PowerShell elevado confere o SHA-256 do script antes de executá-lo, então trocar o arquivo temporário durante o pedido de administrador não dá acesso de administrador.
+- A GUI não traz mais um perfil WireGuard embutido nem procura arquivos `wg-*.conf` em Downloads. Sem perfil, a ativação pede para entrar na conta Proton ou importar um arquivo.
+
+### Corrigido
+
+- **"Desativar" que falha** não deixa mais o botão preso nem religa a VPN no próximo login do Windows.
+- **Preferências:** erro ao ler o `settings.json` não apaga mais tudo. Arquivo inválido vira `settings.json.corrompido` antes de um novo ser gravado.
+- **Windows:** o WireSock Virtual Adapter também é desabilitado quando o túnel cai sozinho. Não vale para o túnel em modo serviço.
+- **Windows:** as pastas `golive-wiresock-*` de ativações anteriores são apagadas do diretório temporário.
+- **Login Proton:** faltava um `await` ao descobrir o nome da conta quando o helper não o devolve.
+- **API:** com o GitHub fora do ar, o catálogo antigo vale por 30 s em vez de cada visita repetir a consulta. O limite de conexões do aviso de atualização passa de 100 para 1000, na API e no proxy. Só vale em servidores que adotarem este código.
+
+### Alterado
+
+- **O fork não depende mais do servidor do projeto original.** A GUI deixa de abrir o aviso instantâneo de `golivebypass.dev`, que só anuncia as releases de lá, e consulta o GitHub na abertura e de hora em hora. O site usa os links da release do fork, e o botão do macOS fica indisponível.
+
+### Removido
+
+- Código sem uso na GUI: teste de proxy, sobras do relato de bug, `bypass.ts` e `sync-bypass`. Também saíram `main-DyEbDfr9.js` e `standalone/tests-pr64/`.
+
 ## [2.1.16] - 2026-12-22
 
 ### Corrigido

@@ -13,19 +13,6 @@ import { enumerateWireSockCandidatesAsync, FALLBACK_WIRESOCK_SDK, formatWireSock
 import { collectWireSockInstallerLogErrors, describeWireSockInstallerExit, installerFolderDiagnosis, windowsInstallerFolderPresent, wireSockInstallerFailureDetail } from "./wiresock-install-diag";
 import { registrarLogWireSock } from "./wiresock-log";
 
-const EMBEDDED_WG_CONF = `[Interface]
-PrivateKey = sLPBSsrhzoqZSOY/XxAzGAy5F+sQKQIIE3WoxG8buWM=
-Address = 10.2.0.2/32
-DNS = 10.2.0.1
-
-[Peer]
-# MX-FREE#16
-PublicKey = mkI+cC9ggzfMdZy1cl3Fl01gPJJxsLXjshXAN8EedQ8=
-AllowedIPs = 0.0.0.0/0, ::/0
-Endpoint = 84.20.27.53:51820
-PersistentKeepalive = 25
-`;
-
 // 3.8.2.1 corrige o checksum TCP de fragmentos IPv4 recebidos (wiresock/WireSockUI#168):
 // até a 3.8.1.1 o Windows descartava os pacotes remontados e o anexo do Discord travava
 // nas rotas que fragmentam (#373/#400).
@@ -1162,18 +1149,6 @@ export async function getWireSockAdapterTrafficAsync(options: { lembrarAusencia?
   }
 }
 
-function tunelConfirmado(): boolean {
-  return isWireSockActive();
-}
-
-async function esperarTunel(tentativas: number, intervaloMs: number): Promise<boolean> {
-  for (let i = 0; i < tentativas; i++) {
-    if (tunelConfirmado()) return true;
-    await new Promise((r) => setTimeout(r, intervaloMs));
-  }
-  return tunelConfirmado();
-}
-
 export function ensureWireGuardConf(installDir: string, customPath?: string): string {
   const confPath = path.join(installDir, "wireguard.conf");
   if (customPath && fs.existsSync(customPath)) {
@@ -1181,23 +1156,10 @@ export function ensureWireGuardConf(installDir: string, customPath?: string): st
     fs.copyFileSync(customPath, confPath);
     return confPath;
   }
-  if (fs.existsSync(confPath)) {
-    return confPath;
+  // Sem perfil, erro: usar outro qualquer mandaria o Discord por uma VPN que a pessoa nao escolheu.
+  if (!fs.existsSync(confPath)) {
+    throw new Error("Nenhum perfil WireGuard encontrado. Entre na conta Proton ou importe um perfil antes de ativar.");
   }
-  const userProfile = process.env.USERPROFILE || "";
-  const dl = path.join(userProfile, "Downloads");
-  if (fs.existsSync(dl)) {
-    try {
-      const files = fs.readdirSync(dl).filter((f) => f.startsWith("wg-") && f.endsWith(".conf"));
-      if (files.length > 0) {
-        fs.mkdirSync(installDir, { recursive: true });
-        fs.copyFileSync(path.join(dl, files[0]), confPath);
-        return confPath;
-      }
-    } catch {}
-  }
-  fs.mkdirSync(installDir, { recursive: true });
-  fs.writeFileSync(confPath, EMBEDDED_WG_CONF, "utf8");
   return confPath;
 }
 
@@ -1372,6 +1334,11 @@ async function applyWireSockProfile(installDir: string, rawConf: string, allowed
     allowed_apps_count: allowedApps.split(",").filter(Boolean).length,
   };
 
+  // O cliente vivo segura o proprio log e impede apagar a pasta no fim: as antigas saem na ativacao seguinte.
+  for (const nome of fs.readdirSync(os.tmpdir())) {
+    if (!nome.startsWith("golive-wiresock-")) continue;
+    try { fs.rmSync(path.join(os.tmpdir(), nome), { recursive: true, force: true }); } catch {}
+  }
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "golive-wiresock-"));
   const serviceScriptPath = path.join(tempDir, "activate-service.ps1");
   const serviceResultPath = path.join(tempDir, "service-result.txt");
@@ -1392,11 +1359,8 @@ async function applyWireSockProfile(installDir: string, rawConf: string, allowed
     // this user's application tunnel and does not inherit a stale global
     // service profile. Starting a service merely proves that SCM accepted a
     // process; it does not prove that the WFP filter captured Discord.
-    fs.writeFileSync(
-      directScriptPath,
-      wireSockDirectScript(wsExe, targetConf, directResultPath, { guiPid: process.pid, stopFlagPath }),
-      { encoding: "utf8", mode: 0o600 },
-    );
+    const directScript = wireSockDirectScript(wsExe, targetConf, directResultPath, { guiPid: process.pid, stopFlagPath });
+    fs.writeFileSync(directScriptPath, directScript, { encoding: "utf8", mode: 0o600 });
     logger.logEvent("info", "wiresock", "activation.attempt", {
       operation_id: operationId,
       attempt_id: directAttemptId,
@@ -1406,7 +1370,7 @@ async function applyWireSockProfile(installDir: string, rawConf: string, allowed
     const directStartedAt = Date.now();
     let directError: unknown = null;
     try {
-      await execFileWithWindow("powershell.exe", elevatedPowerShellFileArgs(directScriptPath, directResultPath), {
+      await execFileWithWindow("powershell.exe", elevatedPowerShellFileArgs(directScriptPath, directScript, directResultPath), {
         windowsHide: true, timeout: 120_000,
       });
     } catch (error) {
@@ -1475,11 +1439,8 @@ async function applyWireSockProfile(installDir: string, rawConf: string, allowed
         });
         throw new Error("A tentativa anterior deixou um processo WireSock ativo. Use Restaurar internet antes de tentar novamente. [WIRESOCK_RECOVERY_REQUIRED]");
       }
-      fs.writeFileSync(
-        serviceScriptPath,
-        wireSockServiceScript(wsExe, targetConf, serviceResultPath),
-        { encoding: "utf8", mode: 0o600 },
-      );
+      const serviceScript = wireSockServiceScript(wsExe, targetConf, serviceResultPath);
+      fs.writeFileSync(serviceScriptPath, serviceScript, { encoding: "utf8", mode: 0o600 });
       const serviceAttemptId = logger.createOperationId("wiresock-service");
       logger.logEvent("info", "wiresock", "activation.attempt", {
         operation_id: operationId,
@@ -1490,7 +1451,7 @@ async function applyWireSockProfile(installDir: string, rawConf: string, allowed
       const serviceStartedAt = Date.now();
       let serviceError: unknown = null;
       try {
-        await execFileWithWindow("powershell.exe", elevatedPowerShellFileArgs(serviceScriptPath), {
+        await execFileWithWindow("powershell.exe", elevatedPowerShellFileArgs(serviceScriptPath, serviceScript), {
           windowsHide: true, timeout: 120_000,
         });
       } catch (error) {
@@ -1682,10 +1643,11 @@ async function runElevatedWireSockWorker(makeScript: (resultPath: string) => str
   const scriptPath = path.join(directory, "worker.ps1");
   const resultPath = path.join(directory, "result.json");
   try {
-    await fs.promises.writeFile(scriptPath, makeScript(resultPath), { encoding: "utf8", mode: 0o600 });
+    const script = makeScript(resultPath);
+    await fs.promises.writeFile(scriptPath, script, { encoding: "utf8", mode: 0o600 });
     let workerError: unknown;
     try {
-      await execFileWithWindow("powershell.exe", elevatedPowerShellFileArgs(scriptPath), { windowsHide: false, timeout: UAC_TIMEOUT_MS });
+      await execFileWithWindow("powershell.exe", elevatedPowerShellFileArgs(scriptPath, script), { windowsHide: false, timeout: UAC_TIMEOUT_MS });
     } catch (error) { workerError = error; }
     // Even a refused cleanup writes a result. A failed UAC/spawn does not.
     try { return await fs.promises.readFile(resultPath, "utf8"); } catch {

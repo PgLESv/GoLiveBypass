@@ -1,12 +1,15 @@
 // Atualizacao automatica via GitHub Releases.
 //
 // Windows: o target e portable, e o electron-updater nao suporta portable (so NSIS).
-// Entao o update do Windows e proprio: o pulso SSE apenas acorda a consulta; a API do
-// GitHub continua sendo a fonte de releases, assets e digests. O exe e baixado, conferido
-// e fica pendente ate o usuario pedir o reinicio.
+// Entao o update do Windows e proprio: a API do GitHub e a fonte de releases, assets e
+// digests, consultada no boot e de hora em hora. O exe e baixado, conferido e fica pendente
+// ate o usuario pedir o reinicio.
 //
-// Linux: o autoUpdater do electron-updater cuida do AppImage. O pulso tambem so acorda a
-// consulta nativa; o download continua sujeito ao canal e a verificacao do updater.
+// Linux: o autoUpdater do electron-updater cuida do AppImage, sujeito ao canal e a
+// verificacao do updater.
+//
+// O fork nao usa o aviso instantaneo (SSE) do upstream: aquele servidor so anuncia as
+// releases do repositorio original.
 
 import { app, BrowserWindow } from "electron";
 import {
@@ -32,20 +35,11 @@ import {
   type Canal,
   type ReleaseCandidata,
 } from "./updater-channel";
-import {
-  createUpdatePulseClient,
-  UPDATE_STREAM_URL,
-  type UpdatePulseClient,
-  type UpdatePulseEvent,
-} from "./update-pulse";
 
-// A beta publicada para os testadores vive no repositorio de producao. O updater
-// e o publisher precisam apontar para o mesmo repositorio, senao o pulso pode
-// acordar a consulta certa mas o download procura a release em outro lugar.
+// O updater e o publisher precisam apontar para o mesmo repositorio.
 const REPO = "PgLESv/GoLiveBypass";
-const CHECK_INTERVAL_MS = 60 * 60 * 1000; // fallback de seguranca: uma vez por hora
+const CHECK_INTERVAL_MS = 60 * 60 * 1000; // uma vez por hora
 const CHECK_MIN_INTERVAL_MS = 60_000;
-const PUSH_RETRY_DELAYS_MS = [30_000, 120_000] as const;
 
 type PendingWindowsUpdate = WindowsAssetIdentity & {
   current: string;
@@ -79,9 +73,6 @@ let quittingForUpdate = false;
 let updateReadyInfo: UpdateReadyInfo | null = null;
 let stateChangeListener: (info: UpdateReadyInfo | null) => void = () => {};
 let applyPendingUpdateImpl: () => Promise<boolean> = async () => false;
-let updatePulse: UpdatePulseClient | null = null;
-let lastPulseDeliveryId: string | null = null;
-const pendingPulseRetries = new Set<ReturnType<typeof setTimeout>>();
 
 function notifyStateChange(): void {
   try {
@@ -486,49 +477,6 @@ async function installPendingLinuxUpdate(): Promise<boolean> {
   }
 }
 
-// ------------------------------------------------------------------ pulso + consultas
-
-function handleUpdatePulse(
-  event: UpdatePulseEvent,
-  getMainWindow: () => BrowserWindow | null,
-  isAutoUpdateEnabled: () => boolean,
-  canalAtual: () => Canal,
-): void {
-  if (event.deliveryId === lastPulseDeliveryId) return;
-  lastPulseDeliveryId = event.deliveryId;
-  if (!isAutoUpdateEnabled()) return;
-
-  console.log(`[updater] pulso recebido: ${event.tag} (beta=${event.prerelease})`);
-  const check = () => {
-    if (process.platform === "win32") {
-      void checkWindowsUpdate(getMainWindow, isAutoUpdateEnabled, canalAtual, {
-        force: true,
-        reason: "webhook",
-      });
-    } else {
-      void checkLinuxUpdate(isAutoUpdateEnabled, canalAtual, "webhook");
-    }
-  };
-
-  check();
-  // O GitHub pode levar alguns segundos para propagar o asset depois do webhook.
-  // As duas retentativas fecham essa janela sem transformar o fallback horario em
-  // uma espera desnecessaria.
-  for (const delay of PUSH_RETRY_DELAYS_MS) {
-    const timer = setTimeout(() => {
-      pendingPulseRetries.delete(timer);
-      check();
-    }, delay);
-    pendingPulseRetries.add(timer);
-  }
-}
-
-function stopUpdatePulse(): void {
-  updatePulse?.stop();
-  for (const timer of pendingPulseRetries) clearTimeout(timer);
-  pendingPulseRetries.clear();
-}
-
 async function checkLinuxUpdate(
   isAutoUpdateEnabled: () => boolean,
   canalAtual: () => Canal,
@@ -601,18 +549,14 @@ export function setupUpdater(
 
   const controller: UpdaterController = {
     setEnabled(enabled) {
-      if (enabled) {
-        updatePulse?.start();
-        if (process.platform === "win32") {
-          void checkWindowsUpdate(getMainWindow, isAutoUpdateEnabled, canalAtual, {
-            force: true,
-            reason: "preferencia-ligada",
-          });
-        } else {
-          void checkLinuxUpdate(isAutoUpdateEnabled, canalAtual, "preferencia-ligada");
-        }
+      if (!enabled) return;
+      if (process.platform === "win32") {
+        void checkWindowsUpdate(getMainWindow, isAutoUpdateEnabled, canalAtual, {
+          force: true,
+          reason: "preferencia-ligada",
+        });
       } else {
-        stopUpdatePulse();
+        void checkLinuxUpdate(isAutoUpdateEnabled, canalAtual, "preferencia-ligada");
       }
     },
     async setChannel(canal) {
@@ -620,7 +564,6 @@ export function setupUpdater(
         void discardPendingWindowsUpdate();
       }
       if (!isAutoUpdateEnabled()) return;
-      updatePulse?.start();
       const reason = canal === "beta" ? "beta-ativada" : "canal-estavel-ativado";
       if (process.platform === "win32") {
         await checkWindowsUpdate(getMainWindow, isAutoUpdateEnabled, canalAtual, {
@@ -649,16 +592,11 @@ export function setupUpdater(
       console.log(`[updater] atualização Linux ${info.version} pronta; aguardando ação no card.`);
     });
 
-    updatePulse = createUpdatePulseClient({
-      url: UPDATE_STREAM_URL,
-      onRelease: (event) => handleUpdatePulse(event, getMainWindow, isAutoUpdateEnabled, canalAtual),
-    });
     setInterval(
-      () => void checkLinuxUpdate(isAutoUpdateEnabled, canalAtual, "fallback-horario"),
+      () => void checkLinuxUpdate(isAutoUpdateEnabled, canalAtual, "horaria"),
       CHECK_INTERVAL_MS,
     );
     if (isAutoUpdateEnabled()) {
-      updatePulse.start();
       void checkLinuxUpdate(isAutoUpdateEnabled, canalAtual, "inicializacao");
     }
     return controller;
@@ -680,16 +618,11 @@ export function setupUpdater(
   }
   setInterval(
     () => void checkWindowsUpdate(getMainWindow, isAutoUpdateEnabled, canalAtual, {
-      reason: "fallback-horario",
+      reason: "horaria",
     }),
     CHECK_INTERVAL_MS,
   );
-  updatePulse = createUpdatePulseClient({
-    url: UPDATE_STREAM_URL,
-    onRelease: (event) => handleUpdatePulse(event, getMainWindow, isAutoUpdateEnabled, canalAtual),
-  });
   if (isAutoUpdateEnabled()) {
-    updatePulse.start();
     void checkWindowsUpdate(getMainWindow, isAutoUpdateEnabled, canalAtual, { reason: "inicializacao" });
   }
   return controller;
@@ -735,7 +668,7 @@ export async function checkWindowsUpdate(
     const ehBeta = escolhida.prerelease;
     console.log(`[updater] candidata ${latest} encontrada (beta=${ehBeta} digest=${escolhida.digest !== null})`);
 
-    // O pulso torna possivel baixar logo, mas nao instala nada sem digest nem troca
+    // Baixa logo, mas nao instala nada sem digest nem troca
     // de processo sem a confirmacao do usuario. A escolha fica retida no card da GUI.
     const atual = portableExePath();
     if (!atual) {

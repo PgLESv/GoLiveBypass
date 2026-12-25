@@ -44,9 +44,11 @@ describe("script de ativacao com supervisor elevado", () => {
 
   it("se o tunel que ele cuidava ja saiu, nao para nada (nao derruba um tunel novo do mesmo perfil)", () => {
     const script = com();
-    const saiu = script.indexOf("if ($tunnelGone) { exit 0 }");
+    const saiu = script.indexOf("if ($tunnelGone) {");
     expect(saiu).toBeGreaterThan(script.indexOf("$tunnelGone = $true; break"));
-    expect(saiu).toBeLessThan(script.indexOf("$null = Stop-GoLiveWireSock", saiu));
+    const saida = script.indexOf("\n  exit 0\n}", saiu);
+    expect(saida).toBeGreaterThan(saiu);
+    expect(saida).toBeLessThan(script.indexOf("$null = Stop-GoLiveWireSock", saiu));
   });
 
   it("limpa o sinal e o resultado antigos antes de subir o tunel", () => {
@@ -112,7 +114,7 @@ describe("parada pelo supervisor: sem UAC", () => {
       }
       if (file === "sc.exe" && args[0] === "query") { callback(null, tunnelAlive ? "STATE : 4 RUNNING" : "STATE : 1 STOPPED", ""); return {}; }
       const wrapper = file === "powershell.exe" ? Buffer.from(args.at(-1) ?? "", "base64").toString("utf16le") : "";
-      const workerPath = wrapper.match(/\$scriptPath = '([^']+)'/)?.[1];
+      const workerPath = wrapper.match(/ReadAllBytes\(''([^']+)''\)/)?.[1];
       if (workerPath) {
         const script = fs.readFileSync(workerPath, "utf8");
         const resultPath = script.match(/\[IO.File\]::WriteAllText\('([^']+)'/)?.[1];

@@ -58,4 +58,30 @@ describe("adaptador virtual do WireSock", () => {
     expect(result.stopped).toBe(false);
     expect(calls).toEqual([]);
   }, 30_000);
+
+  // O script inteiro da ativacao, com um cliente falso que morre sozinho logo depois de subir.
+  it.skipIf(process.platform !== "win32").each([
+    ["sem substituto, o adaptador e desligado", "", ["Disconnected"]],
+    ["com outro WireSock no lugar, nao e tocado", "[PSCustomObject]@{ Id=9 }", []],
+  ])("tunel que cai sozinho: %s", (_caso, outro, esperado) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "glb-adapter-"));
+    dirs.push(dir);
+    const calls = path.join(dir, "calls.txt");
+    const file = path.join(dir, "ativar.ps1");
+    const stubs = `
+function Get-CimInstance {}
+function Start-Sleep {}
+function Stop-Process { throw 'nao deveria parar nada' }
+function Get-Process { param($Name, $Id, $ErrorAction) if ($Name) { ${outro} } else { 'app aberto' } }
+function Get-NetAdapter { param($InterfaceDescription, $ErrorAction) [PSCustomObject]@{ Status='Disconnected' } }
+function Disable-NetAdapter { param([Parameter(ValueFromPipeline=$true)]$InputObject, [switch]$Confirm) process { Add-Content -LiteralPath '${calls}' $InputObject.Status } }
+# Sem este stub o PowerShell carrega o modulo NetAdapter real por cima dos outros.
+function Enable-NetAdapter { param([Parameter(ValueFromPipeline=$true)]$InputObject, [switch]$Confirm) process {} }
+function Start-Process { $c = [PSCustomObject]@{ Id=7; Handle=1; HasExited=$false; n=0 }; $c | Add-Member ScriptMethod Refresh { $this.n++; $this.HasExited = $this.n -ge 3 }; $c }
+`;
+    fs.writeFileSync(file, "\uFEFF" + stubs + wireSockDirectScript("C:\\ws.exe", "C:\\a.conf", path.join(dir, "r.txt"), { guiPid: 1, stopFlagPath: path.join(dir, "stop.flag") }).slice(1));
+    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file], { stdio: "ignore" });
+    expect(fs.readFileSync(path.join(dir, "r.txt"), "utf8")).toContain("DIRECT_RUNNING: pid=7");
+    expect(fs.existsSync(calls) ? fs.readFileSync(calls, "utf8").trim().split(/\r?\n/) : []).toEqual(esperado);
+  }, 30_000);
 });

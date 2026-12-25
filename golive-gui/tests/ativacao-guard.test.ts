@@ -289,9 +289,8 @@ describe("guarda de ativacao duplicada", () => {
 
   it("integra discovery bounded sem bloquear LOCALAPPDATA ausente", () => {
     const src = fs.readFileSync(path.resolve(process.cwd(), "electron/main.ts"), "utf8");
-    const discovery = src.slice(src.indexOf("function getWinDiscordInstalls"), src.indexOf("function getMacDiscordInstalls"));
-    expect(discovery).toContain("windowsDiscoveryCache.read(options)");
-    expect(discovery).toContain("withNoAsar");
+    const discovery = src.slice(src.indexOf("async function getWindowsDiscordInstallsAsync"), src.indexOf("async function getDiscordInstallsAsync"));
+    expect(discovery).toContain("windowsDiscoveryCache.readAsync(options)");
     expect(discovery).not.toContain("if (!localAppData) return []");
     expect(src).toContain("collectWindowsDiscoverySnapshot");
     expect(src).toContain("createWindowsDiscoveryCache");

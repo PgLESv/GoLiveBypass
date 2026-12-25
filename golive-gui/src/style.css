@@ -1854,16 +1854,8 @@ body.logs-window {
   text-decoration-color: currentColor;
 }
 
-.bug-link {
-  background: none;
-  border: none;
-  padding: 0;
-  font: inherit;
-  cursor: pointer;
-}
-
 /* ------------------------------------------------------------
-   Dialog de report de bug — overlay + painel
+   Dialog de escolha de rota — overlay + painel
    ------------------------------------------------------------ */
 .bug-dialog[hidden] { display: none !important; }
 .bug-dialog {
@@ -1928,61 +1920,11 @@ body.logs-window {
 .route-prompt__name { font-size: 13.5px; font-weight: 600; color: var(--ink-strong); }
 .route-prompt__badge { margin-left: 4px; font-size: 10.5px; font-weight: 500; color: var(--muted); }
 .route-prompt__desc { font-size: 12px; line-height: 1.4; color: var(--muted); }
-.bug-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--ink);
-}
-.bug-field span { font-weight: 600; font-size: 11px; letter-spacing: 0.02em; color: var(--muted); }
-.bug-field input,
-.bug-field textarea {
-  width: 100%;
-  background: var(--canvas);
-  border: 1px solid var(--line-strong);
-  color: var(--ink);
-  border-radius: var(--r-sm);
-  padding: 9px 10px;
-  font-family: inherit;
-  font-size: 13px;
-  outline: none;
-  resize: vertical;
-  transition: border-color 150ms var(--ease), box-shadow 150ms var(--ease);
-}
-.bug-field input:focus,
-.bug-field textarea:focus {
-  border-color: var(--ink-strong);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ink-strong) 12%, transparent);
-}
-.bug-check {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--muted);
-  cursor: pointer;
-  user-select: none;
-}
-.bug-check input { accent-color: var(--ink-strong); }
-.bug-status {
-  min-height: 16px;
-  font-size: 11px;
-  line-height: 1.4;
-  color: var(--muted);
-}
-.bug-status--ok { color: var(--ok-ink); }
-.bug-status--err { color: var(--err-ink); }
 .bug-dialog__actions {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 2px;
-}
-/* Estado de sucesso: botao unico centralizado sob a mensagem de agradecimento */
-.bug-dialog--success .bug-dialog__actions {
-  justify-content: center;
-  margin-top: 10px;
 }
 .bug-btn {
   min-height: 34px;
@@ -2000,32 +1942,7 @@ body.logs-window {
   color: var(--ink);
 }
 .bug-btn--ghost:hover { background: var(--surface-muted); }
-.bug-btn--primary {
-  background: var(--ink-strong);
-  color: var(--canvas);
-  border-color: var(--ink-strong);
-}
-.bug-btn--primary:hover { filter: brightness(1.08); }
 .bug-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-
-.bug-btn__spinner {
-  display: none;
-  width: 14px;
-  height: 14px;
-  border: 2px solid currentColor;
-  border-top-color: transparent;
-  border-radius: 50%;
-  animation: bug-spin 0.6s linear infinite;
-}
-.bug-btn--loading .bug-btn__text { opacity: 0.85; }
-.bug-btn--loading .bug-btn__spinner { display: inline-block; }
-.bug-btn--primary.bug-btn--loading {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-}
-@keyframes bug-spin { to { transform: rotate(360deg); } }
 
 /* ------------------------------------------------------------
    Dialog de configurações — painel compacto, inspirado nos cards do site.

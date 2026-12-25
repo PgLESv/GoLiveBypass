@@ -49,14 +49,19 @@ test("L1 mascara credenciais em URL, headers, token Discord, gateway, e-mail e h
         "proxy=socks5://ana:" + SENHA_MARCADOR + "@10.0.0.1:1080",
         "Authorization: Bearer abcdef123456",
         "token mfa.abcdefghijklmnopqrstuvwxyz123456 do usuario",
+        // Em pedaços: inteiro, o GitHub o toma por um token real e recusa o push.
+        "token " + ["MTAxMTIzNDU2Nzg5MTIzNDU2", "MS4yMw", "abcdefghijklmnopqrstuvwxyz0123456789"].join(".") + " do usuario",
         "gateway wss=https://gateway-us-east1.discord.gg/?encoding=etf&v=9",
         "contato ana.silva@exemplo.com",
         "perfil /home/ana/.local/share/GoLiveBypass/plugin-vpn/wiresock-discord.conf",
+        "perfil C:\\Users\\ana\\AppData\\Local\\GoLiveBypass\\golivebypass.log",
     ].join("\n");
 
     const limpo = redigir(linha, [], TOKEN_MARCADOR);
 
     assert.doesNotMatch(limpo, new RegExp(SENHA_MARCADOR));
+    assert.doesNotMatch(limpo, /MS4yMw/);
+    assert.match(limpo, /C:\\Users\\<usuario>\\AppData/);
     assert.match(limpo, /socks5:\/\/ana:\*\*\*@10\.0\.0\.1:1080/);
     assert.match(limpo, /Authorization: \*\*\*/);
     assert.doesNotMatch(limpo, /mfa\./);

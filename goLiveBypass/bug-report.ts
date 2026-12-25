@@ -180,8 +180,7 @@ const RE_IDENTITY_LABEL = /\b(?<!another\s)(nome|name|usu[aá]rio|username|user)
 const RE_PRIVATE_KEY = /(PrivateKey\s*=\s*)\S+/gi;
 const RE_WG_ENDPOINT = /(Endpoint\s*=\s*)\S+/gi;
 
-/** L1 — padrões conhecidos. Espelha `golive-gui/electron/redact.ts` (mais as duas regras
- * acima, que a GUI aplica em outro ponto do seu pipeline). */
+/** L1 — padrões conhecidos. */
 export function l1Padroes(texto: string): string {
     return texto
         .replace(RE_CREDS_URL, (_tudo, scheme, user) => `${scheme}${user}:***@`)

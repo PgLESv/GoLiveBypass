@@ -170,8 +170,8 @@ describe("wiring do canal no updater e no workflow", () => {
     expect(updater).toContain("escolherAssetWindows(String(item.tag_name), assets)");
     expect(updater).not.toContain("a.name.startsWith(EXE_PREFIX)");
     expect(updater).toContain("CHECK_INTERVAL_MS = 60 * 60 * 1000");
-    expect(updater).toContain("createUpdatePulseClient");
-    expect(updater).toContain("UPDATE_STREAM_URL");
+    // O aviso instantaneo do upstream so anuncia as releases dele: o fork nao se conecta la.
+    expect(updater).not.toMatch(/update-pulse|golivebypass\.dev/);
     expect(updater).toContain("pending-windows-update.json");
     expect(updater).toContain('const reason = canal === "beta" ? "beta-ativada"');
     expect(updater).toContain("await checkWindowsUpdate");

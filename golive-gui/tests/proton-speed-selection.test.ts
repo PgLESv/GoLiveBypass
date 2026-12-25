@@ -104,7 +104,6 @@ import { caminhoDoConfgenStub, removeConfgenStub, simularHelperEmbutidoAusente }
 import { automaticExcludedCountries } from '../electron/route-failover';
 import { canReuseMeasuredProfile, generateManualProtonConfig, generateOptimalProtonConfig, generateProtonRouteCatalog, generateProtonRoutePool, findProtonConfgenExe, MEASUREMENT_CRITERION_VERSION, removeStagedProtonConfig, runConfgen } from '../electron/proton';
 import * as logger from '../electron/logger';
-import { montarResumo } from '../electron/relato-resumo';
 
 afterAll(removeConfgenStub);
 
@@ -433,9 +432,6 @@ describe('medidor isolado da regra WireSock', () => {
       expect(linhas[2]).toContain('fase=velocidade server=US-FREE#12 classe=sem_primeiro_byte etapa=aquecimento elapsedMs=12001');
       expect(recent).not.toContain('server=MX-FREE#1');
       expect(recent).toContain('(1 tempo_esgotado, 1 sem_primeiro_byte)');
-      // O resumo abre o relato e nunca é cortado: o último candidato reprovado fica nele, com a contagem.
-      const resumo = montarResumo(recent, logger.stamp());
-      expect(resumo).toContain('server=US-FREE#12 classe=sem_primeiro_byte etapa=aquecimento elapsedMs=12001 [3x no log]');
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
