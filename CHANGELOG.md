@@ -6,6 +6,8 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [2.1.17] - 2026-12-24
+
 ### Segurança
 
 - **Senha da Proton fora do log e da linha de comando.** O login passava a senha como argumento do helper, visível para outros programas, e o `gui.log` a gravava em texto puro. Agora senha, código 2FA e token do CAPTCHA vão por stdin, e usuário e senha são mascarados no log. Um `gui.log` antigo que registrou um login pode conter a senha: não o compartilhe.
@@ -28,6 +30,12 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 ### Removido
 
 - Código sem uso na GUI: teste de proxy, sobras do relato de bug, `bypass.ts` e `sync-bypass`. Também saíram `main-DyEbDfr9.js` e `standalone/tests-pr64/`.
+
+### Sincronização Upstream (GoLiveBypass 2.0.23)
+
+- **Windows:** o Discord Phoenix oficial é reconhecido pelo processo aberto, mesmo fora da pasta padrão.
+- **Linux:** o Discord nativo abre com o bypass no Fedora e no openSUSE com o SELinux ativo.
+- **Plugin Linux:** a elevação funciona em clientes que rodam com `NoNewPrivs: 1`, como o Vesktop 1.7.3.
 
 ## [2.1.16] - 2026-12-22
 
@@ -391,13 +399,20 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 - Corrige a troca do executável portable no Windows para relançar com o nome da nova versão, em vez de manter o nome anterior.
 - Adiciona um toast interno na GUI quando uma atualização é baixada e fica pronta para reiniciar.
 
-## [Unreleased upstream]
+## [2.0.23] - 2026-12-23
+
+Versão estável que consolida a linha `2.0.23-beta-1` a `2.0.23-beta-3` e os PRs #516, #521, #526, #527, #528, #529, #531 e #536: suporte a RustCord e Discord Phoenix (incluindo o reconhecimento por processo do Phoenix oficial no Windows) com seletor determinístico de cliente Discord; recuperação de sessão Proton corrompida (#522) e orientação acionável quando o antivírus bloqueia o helper Proton (#501); `wg setconf` resiliente a AppArmor em modo `enforce` e abertura do Discord nativo no Fedora/openSUSE Tumbleweed sob SELinux (#533); elevação via `pkexec` no plugin Linux sob `NoNewPrivs: 1` (Vesktop 1.7.3 / Electron 45) via `systemd-run --user`; e cobertura de CI para a suíte da GUI e testes do helper Proton.
+
+**Verificado:** suíte `golive-gui` no Linux (`npm test`: 118/118 arquivos, 1706 passaram e 52 blocos exclusivos de Windows `runIf(win32)` pulados), `npx tsc --noEmit`, `npm run typecheck:electron`, `npm run check-bypass`, `npm run compile`, `node --test tests/test-plugin-update-archive.mjs` (2/2), `bash -n standalone/golivebypass-standalone.sh` e `go vet ./... && go test -race ./...` em `tools/proton-confgen/`. **Não verificado:** execução ao vivo de ativação/roteamento real em Windows empacotado (incluindo Phoenix fora da pasta padrão), macOS, Flatpak Linux e fallback de terminal sem agente Polkit.
 
 ### Corrigido
 
+- **Plugin Linux: elevação via `pkexec` funciona mesmo quando o cliente Electron roda com `NoNewPrivs: 1`.** Clientes recentes baseados em Electron/Chromium (como Vesktop 1.7.3 / Electron 45) iniciam o processo principal com `NoNewPrivs: 1`, fazendo o kernel ignorar o bit `setuid` do `/usr/bin/pkexec` e falhar imediatamente com `exit 127` (`pkexec must be setuid root`) antes de abrir o diálogo do polkit. Agora `resolveCommandInvocation`, `resolveTerminalAuthorizationSpec` (`goLiveBypass/vpn-linux.ts`) e o relaunch nativo para o namespace (`goLiveBypass/native.ts`) detectam `NoNewPrivs: 1` via `/proc/self/status` (`isProcessNoNewPrivs`) e encaminham o `pkexec` pelo `systemd-run --user --collect --quiet --wait --pipe --` (reaproveitando a mesma ponte de sessão já usada dentro do namespace), além de reportar a dependência de `systemd-run` e orientar o usuário quando `NoNewPrivs` bloqueia a elevação. Lacuna: a GUI Linux e o standalone usam `sudo`/diálogo próprio fora do processo do Discord, não afetados por este fluxo.
 - **Linux: `wg setconf` resiliente a perfil AppArmor em modo `enforce`.** Quando o perfil AppArmor do `wg` bloqueava a leitura do arquivo temporário do usuário em `/tmp` (`fopen: Permission denied`), a ativação e a troca de rota falhavam na GUI e no plugin Linux. Agora `wg_setconf_apply` (`standalone/golivebypass-standalone.sh`) e `linuxWireGuardSetconfCommand` (`goLiveBypass/vpn-linux.ts`) aplicam a configuração dentro de uma única execução elevada usando, em ordem: arquivo temporário `0600` criado atomicamente (`set -C`) em `/etc/wireguard/golive-<token>.conf` (recusando symlink e removido imediatamente e via `trap`), pipe anônimo em `/dev/stdin` e, como último recurso, o caminho original — sem alterar políticas AppArmor do sistema nem pedir senha extra. Se todas as tentativas falharem por permissão, o erro redige `PrivateKey`/`PresharedKey` e orienta o ajuste local em `/etc/apparmor.d/local/wg`. Lacuna: a variante local experimental `goLiveBypass-sunbird` não faz parte desta árvore.
+- **Windows: o Discord Phoenix oficial aberto passa a ser reconhecido pelo processo.** Ele roda de `%LOCALAPPDATA%\Discord\phoenix-<versão>\Discord.exe`, sem pasta `resources`, e a descoberta por processo só aceitava `app-*` ou `resources`. Na instalação padrão a raiz já era achada pelo iniciador; a diferença aparece quando o Discord está em uma pasta que só o processo revela. O `Update.exe` dessa instalação também passa a ser procurado na raiz.
 - **Sessão Proton corrompida não trava mais novos logins (#522).** Quando `proton-session.json` ficava corrompido (por exemplo, preenchido com bytes nulos após queda de energia), o `proton-confgen` falhava ao ler o cache mesmo em um login novo com senha (`-login-only`), impedindo conectar qualquer conta. O `SessionStore` agora faz `Sync()` antes do `Close()` na escrita atômica, classifica erros de desserialização em `CorruptSessionError` (`INVALID_SESSION`) e remove o arquivo regular corrompido antes de autenticar com senha (mantendo a recusa a symlinks).
 - **Mensagem acionável quando o antivírus bloqueia o componente Proton (#501).** Erros `spawn UNKNOWN` / `EACCES` / `EPERM` ao iniciar o `proton-confgen` passam a orientar o usuário a extrair o aplicativo fora de `Downloads`/`Temp` e conferir o Histórico de proteção do antivírus, em vez de acusar erro de rede.
+- **Linux: o Discord nativo passa a abrir com o bypass no Fedora e no openSUSE Tumbleweed (#533).** Com o SELinux ativo, a ativação falhava com `exec of "/usr/bin/sudo" failed: Permission denied`. O Discord nativo abre num serviço temporário do systemd, e o SELinux não deixa um serviço que começa pelo `ip` executar o `sudo`. Agora o serviço começa pelo `env`, que chama o `ip`. O Discord em Flatpak abre por outro caminho e não tinha o problema.
 
 ### Adicionado
 
