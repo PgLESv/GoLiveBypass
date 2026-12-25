@@ -12,9 +12,9 @@ import { terminalCommands } from '../data/install'
 
 describe('release catalog', () => {
   it('mantém apenas um fallback de emergência da stable atual', () => {
-    expect(release.version).toBe('2.1.16')
+    expect(release.version).toBe('2.1.17')
     expect(fallbackReleaseCatalog.channel).toBe('stable')
-    expect(downloads.windowsGui).toContain('/releases/download/v2.1.16/')
+    expect(downloads.windowsGui).toContain('/releases/download/v2.1.17/')
   })
 
   it('sem API configurada, só oferece arquivos publicados pelo fork', () => {
@@ -34,7 +34,7 @@ describe('release catalog', () => {
   })
 
   it('expõe os caminhos usados pelas páginas', () => {
-    expect(downloads.windowsGui).toContain('/releases/download/v2.1.16/')
+    expect(downloads.windowsGui).toContain('/releases/download/v2.1.17/')
     expect(downloads.installerPosix).toContain('/main/installer/golivebypass-installer.sh')
   })
 
