@@ -2140,6 +2140,10 @@ body.logs-window {
   height: 1px;
   opacity: 0;
 }
+.settings-switch:has(input:disabled) {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
 .settings-switch input:focus-visible + .switch-track {
   outline: 2px solid var(--ink-strong);
   outline-offset: 2px;

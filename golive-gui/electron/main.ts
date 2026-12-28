@@ -159,7 +159,8 @@ async function resolveProtonPlan(username: string, force = false): Promise<proto
     generation,
     expiresAt: 0,
   };
-  const request = proton.getProtonPlan(settingsDir(), username).catch(() => unknownProtonPlan());
+  const request = proton.getProtonPlan(settingsDir(), username).catch(() => unknownProtonPlan())
+    .then((result) => proton.planOrLastConfirmed(result, username, readSharedSettings()));
   entry.inFlight = request;
   protonPlanCache = entry;
   const result = await request;
@@ -1968,6 +1969,7 @@ async function buildProtonRoutePoolNow(
       freeOnly: true,
       autoPing: settings.protonAutoPing !== false,
       avoidFreeMexico: settings.protonAvoidFreeMexico === true,
+      disabledRegions: settings.protonDisabledRegions,
       size: Math.max(1, Math.min(3, Math.floor(count))),
       excludeServers: [...excluded],
       signal: controller?.signal,
@@ -2762,6 +2764,7 @@ async function ensureProtonActivationProfile() {
     freeOnly: plan.status !== "premium",
     autoPing: s.protonAutoPing !== false,
     avoidFreeMexico: s.protonAvoidFreeMexico === true,
+    disabledRegions: s.protonDisabledRegions,
     speedTest: false,
   });
   if (!gen.success) throw new Error(gen.error || "Não foi possível preparar uma rota ProtonVPN.");
@@ -2778,6 +2781,11 @@ async function ensureProtonActivationProfile() {
 // Sem o teste de velocidade da abertura, a seleção rápida (só ping) fica no país da última rota.
 function lastProtonCountry(settings: any): string {
   const country = String(settings.protonLastServer?.country ?? "").trim().toUpperCase();
+  const allowed = proton.automaticCountries({
+    freeOnly: settings.protonIsPaid !== true,
+    disabledRegions: settings.protonDisabledRegions,
+  });
+  if (allowed && !allowed.split(",").includes(country)) return "";
   return /^[A-Z]{2}$/.test(country) ? country : "";
 }
 
@@ -2826,6 +2834,7 @@ async function optimizeProtonRouteAtStartup(
         freeOnly,
         autoPing,
         avoidFreeMexico: settings.protonAvoidFreeMexico === true,
+        disabledRegions: settings.protonDisabledRegions,
         speedTest: fullTest,
         signal,
         onProgress: (progress) => {
@@ -4253,6 +4262,7 @@ ipcMain.handle("get-proton-settings", async () => {
     autoPing: s.protonAutoPing !== false,
     autoFailover: s.protonAutoFailover !== false,
     avoidFreeMexico: s.protonAvoidFreeMexico === true,
+    disabledRegions: proton.disabledRegions(s.protonDisabledRegions, isPaid),
     startupSpeedTest: s.protonStartupSpeedTest !== false,
     routePreference: s.protonRoutePreference === "manual"
       ? "manual"
@@ -4285,7 +4295,8 @@ ipcMain.handle("set-proton-settings", async (_event, settings: any) => {
     typeof settings?.country === "string" ||
     typeof settings?.freeOnly === "boolean" ||
     typeof settings?.autoPing === "boolean" ||
-    typeof settings?.avoidFreeMexico === "boolean";
+    typeof settings?.avoidFreeMexico === "boolean" ||
+    Array.isArray(settings?.disabledRegions);
   if (filterChanged || settings?.autoFailover === false) stopProtonFailoverMonitor();
   if (filterChanged) {
     clearProtonRoutePool();
@@ -4298,6 +4309,8 @@ ipcMain.handle("set-proton-settings", async (_event, settings: any) => {
     if (typeof settings?.autoPing === "boolean") patch.protonAutoPing = settings.autoPing;
     if (typeof settings?.autoFailover === "boolean") patch.protonAutoFailover = settings.autoFailover;
     if (typeof settings?.avoidFreeMexico === "boolean") patch.protonAvoidFreeMexico = settings.avoidFreeMexico;
+    const regions = proton.savedDisabledRegions(settings?.disabledRegions);
+    if (regions) patch.protonDisabledRegions = regions;
     if (typeof settings?.startupSpeedTest === "boolean") patch.protonStartupSpeedTest = settings.startupSpeedTest;
     if (settings?.routePreference === "auto" || settings?.routePreference === "manual") {
       patch.protonRoutePreference = settings.routePreference;
@@ -4317,6 +4330,10 @@ ipcMain.handle("check-proton-session", async (_event, username?: string) => {
   const user = username || (await recoverProtonUsername()) || (s.protonUsername as string) || "";
   if (!user) return { valid: false, error: "Usuário não especificado" };
   const res = await proton.checkProtonSession(settingsDir(), user);
+  // O helper responde "grátis" também quando só a consulta do plano falhou.
+  if (res.valid && !res.isPaid && s.protonIsPaid === true && (await resolveProtonPlan(user)).status === "premium") {
+    Object.assign(res, { tier: s.protonTier, planTitle: s.protonPlanTitle, isPaid: true });
+  }
   if (res.valid) {
     updateSharedSettings({
       protonUsername: res.username || user,
@@ -4503,6 +4520,7 @@ ipcMain.handle("login-proton", async (event, payload: { username: string; passwo
         countries: (s.protonCountry as string) || undefined,
         freeOnly: !res.isPaid,
         autoPing: s.protonAutoPing !== false,
+        disabledRegions: s.protonDisabledRegions,
       });
       if (gen.success) {
         updateSharedSettings({ protonLastServer: gen });
@@ -4591,6 +4609,7 @@ ipcMain.handle("discover-proton-routes", async (event, options?: ProtonRouteDisc
           username,
           countries: country || undefined,
           freeOnly,
+          disabledRegions: settings.protonDisabledRegions,
           excludeServers: previousServer ? [previousServer] : [],
           measurePing,
           signal,
@@ -4729,6 +4748,7 @@ ipcMain.handle("optimize-proton-route", async (event, options?: ProtonOptimizati
       const freeOnly = plan.status !== "premium";
       const autoPing = options?.autoPing !== undefined ? options.autoPing : (s.protonAutoPing !== false);
       const avoidFreeMexico = s.protonAvoidFreeMexico === true;
+      const disabledRegions = s.protonDisabledRegions;
 
       // A abertura/login deve confirmar a rota novamente quando o túnel está
       // inativo. O reaproveitamento continua disponível apenas para fluxos que
@@ -4736,13 +4756,13 @@ ipcMain.handle("optimize-proton-route", async (event, options?: ProtonOptimizati
       const previous = s.protonLastServer;
       let speedTest = options?.speedTest !== false;
       const refreshOnStartup = options?.refreshOnStartup === true;
-      if (!refreshOnStartup && options?.reuseMeasured && proton.canReuseMeasuredProfile(settingsDir(), previous, { username, country, freeOnly, autoPing, avoidFreeMexico })) {
+      if (!refreshOnStartup && options?.reuseMeasured && proton.canReuseMeasuredProfile(settingsDir(), previous, { username, country, freeOnly, autoPing, avoidFreeMexico, disabledRegions })) {
         return { ...previous, success: true };
       }
       // Continuing without a new test keeps only a profile matching the current
       // account and filters; otherwise the helper performs its normal quick
       // selection and writes a fresh profile.
-      if (!speedTest && proton.canReuseMeasuredProfile(settingsDir(), previous, { username, country, freeOnly, autoPing, avoidFreeMexico })) {
+      if (!speedTest && proton.canReuseMeasuredProfile(settingsDir(), previous, { username, country, freeOnly, autoPing, avoidFreeMexico, disabledRegions })) {
         return { ...previous, success: true };
       }
       if (speedTest) {
@@ -4808,6 +4828,7 @@ ipcMain.handle("optimize-proton-route", async (event, options?: ProtonOptimizati
         freeOnly,
         autoPing,
         avoidFreeMexico,
+        disabledRegions,
         speedTest: fullTest,
         signal,
         onProgress: sendProgress,

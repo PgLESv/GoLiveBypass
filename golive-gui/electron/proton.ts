@@ -841,9 +841,46 @@ function structuredProtonError(code: string): { message: string; retryable: bool
 // só as Américas dão latência útil: a busca automática mede apenas elas. País escolhido prevalece.
 export const PAID_AUTO_COUNTRIES = 'US,CA,MX,AR,CL,CO,PE,CR,EC,PA,PR,UY,VE,BO,PY,GT,HN,SV,NI,DO,JM,BS,BZ,TT';
 
-export function automaticCountries(options: { countries?: string; freeOnly?: boolean }): string {
+// Regiões que o usuário pode desligar em Configurações. A Proton usa UK; GB fica por segurança.
+export const PROTON_REGIONS = {
+  'south-america': 'AR,BO,CL,CO,EC,GY,PE,PY,SR,UY,VE',
+  'north-america': 'US,CA,MX,CR,PA,PR,GT,HN,SV,NI,DO,JM,BS,BZ,TT,CU,HT,GL',
+  'europe': 'AD,AL,AT,BA,BE,BG,BY,CH,CY,CZ,DE,DK,EE,ES,FI,FR,GB,GR,HR,HU,IE,IS,IT,LI,LT,LU,LV,MC,MD,ME,MK,MT,NL,NO,PL,PT,RO,RS,RU,SE,SI,SK,TR,UA,UK,XK',
+  'asia-oceania': 'AF,AM,AU,AZ,BD,BN,BT,CN,GE,HK,ID,IN,JP,KG,KH,KR,KZ,LA,LK,MM,MN,MO,MY,NP,NZ,PG,PH,PK,SG,TH,TJ,TM,TW,UZ,VN',
+  'africa-middle-east': 'AE,AO,BH,CD,CI,CM,DZ,EG,ER,ET,GA,GH,GN,IL,IQ,JO,KE,KM,KW,LB,LY,MA,MR,MU,MZ,NG,OM,PS,QA,RW,SA,SD,SN,SO,SS,SY,TD,TG,TN,TZ,UG,YE,ZA,ZW',
+} as const;
+type ProtonRegion = keyof typeof PROTON_REGIONS;
+const REGION_IDS = Object.keys(PROTON_REGIONS) as ProtonRegion[];
+
+/** Escolha salva, ou undefined quando não há uma válida (desligar todas não deixaria rota nenhuma). */
+export function savedDisabledRegions(saved: unknown): ProtonRegion[] | undefined {
+  if (!Array.isArray(saved)) return undefined;
+  const disabled = REGION_IDS.filter((region) => saved.includes(region));
+  return disabled.length < REGION_IDS.length ? disabled : undefined;
+}
+
+/** O que as chaves mostram: sem escolha salva, a conta paga já vem só com as Américas. */
+export function disabledRegions(saved: unknown, isPaid: boolean): ProtonRegion[] {
+  return savedDisabledRegions(saved) ?? (isPaid ? ['europe', 'asia-oceania', 'africa-middle-east'] : []);
+}
+
+export function automaticCountries(options: { countries?: string; freeOnly?: boolean; disabledRegions?: unknown }): string {
   const explicit = options.countries?.trim() ?? '';
-  return explicit || options.freeOnly !== false ? explicit : PAID_AUTO_COUNTRIES;
+  if (explicit) return explicit;
+  const disabled = savedDisabledRegions(options.disabledRegions);
+  if (!disabled) return options.freeOnly === false ? PAID_AUTO_COUNTRIES : '';
+  if (disabled.length === 0) return '';
+  return REGION_IDS.filter((region) => !disabled.includes(region)).map((region) => PROTON_REGIONS[region]).join(',');
+}
+
+/**
+ * Uma consulta de plano que falha não rebaixa a conta paga já confirmada: tratada como
+ * grátis, a busca ia para os servidores Free do mundo inteiro.
+ */
+export function planOrLastConfirmed(result: ProtonPlanResult, username: string, saved: any): ProtonPlanResult {
+  if (result.status !== 'unknown' || saved?.protonIsPaid !== true ||
+    !protonIdentityMatches(String(saved.protonUsername || ''), username)) return result;
+  return { success: true, status: 'premium', maxTier: saved.protonTier, planTitle: saved.protonPlanTitle };
 }
 
 /**
@@ -869,6 +906,7 @@ export async function generateOptimalProtonConfig(
     freeOnly?: boolean;
     autoPing?: boolean;
     avoidFreeMexico?: boolean;
+    disabledRegions?: unknown;
     speedTest?: boolean;
     signal?: AbortSignal;
     onProgress?: (progress: ProtonOptimizationProgress) => void;
@@ -1202,6 +1240,7 @@ export async function generateProtonRouteCatalog(
     username: string;
     countries?: string;
     freeOnly?: boolean;
+    disabledRegions?: unknown;
     excludeServers?: string[];
     measurePing?: boolean;
     signal?: AbortSignal;
@@ -1227,7 +1266,7 @@ export async function generateProtonRouteCatalog(
   ];
   if (options.measurePing) args.push('-auto-ping');
   if (options.onProgress) args.push('-progress-json');
-  const countries = options.measurePing ? automaticCountries(options) : options.countries?.trim();
+  const countries = automaticCountries(options);
   if (countries) args.push('-countries', countries);
   if (options.freeOnly !== false) args.push('-free-only');
   const excluded = (options.excludeServers ?? []).map((item) => item.trim()).filter(Boolean);
@@ -1298,6 +1337,7 @@ export async function generateProtonRoutePool(
     freeOnly?: boolean;
     autoPing?: boolean;
     avoidFreeMexico?: boolean;
+    disabledRegions?: unknown;
     size: number;
     excludeServers?: string[];
     signal?: AbortSignal;
@@ -1406,12 +1446,13 @@ function finitePositive(value: unknown): value is number {
 export function canReuseMeasuredProfile(
   installDir: string,
   previous: any,
-  filter: { username: string; country?: string; freeOnly?: boolean; autoPing?: boolean; avoidFreeMexico?: boolean },
+  filter: { username: string; country?: string; freeOnly?: boolean; autoPing?: boolean; avoidFreeMexico?: boolean; disabledRegions?: unknown },
 ): boolean {
   if (!previous || previous.measurementVersion !== MEASUREMENT_CRITERION_VERSION) return false;
   // Um perfil medido antes da exclusão não pode manter o usuário numa rota que ela tiraria.
   if (automaticExcludedCountries({ countries: filter.country, freeOnly: filter.freeOnly, avoidFreeMexico: filter.avoidFreeMexico }).split(',').includes(String(previous.country ?? ''))) return false;
-  if (!filter.country && filter.freeOnly === false && !PAID_AUTO_COUNTRIES.split(',').includes(String(previous.country ?? '').toUpperCase())) return false;
+  const allowed = automaticCountries({ freeOnly: filter.freeOnly, disabledRegions: filter.disabledRegions });
+  if (!filter.country && allowed && !allowed.split(',').includes(String(previous.country ?? '').toUpperCase())) return false;
   if (!protonIdentityMatches(String(previous.measurementUsername || ''), filter.username)) return false;
   if (String(previous.measurementCountry || '') !== String(filter.country || '')) return false;
   if (previous.measurementFreeOnly !== (filter.freeOnly !== false) || previous.measurementAutoPing !== (filter.autoPing !== false)) return false;

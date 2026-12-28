@@ -6,6 +6,14 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Adicionado
+
+- **Configurações → "Regiões das rotas Proton".** Cada região (América do Sul, América do Norte e Central, Europa, Ásia e Oceania, África e Oriente Médio) pode ser desligada. Região desligada não é testada, não vira reserva e não aparece na lista de rotas. Conta paga começa só com as Américas ligadas, e a lista manual passa a seguir essa escolha: ligue as outras regiões para vê-las. O plugin Vencord ainda não tem essa opção.
+
+### Corrigido
+
+- **Conta paga testava servidores grátis do mundo inteiro, inclusive do Japão.** Quando a consulta do plano à Proton demorava mais de 10 s, a conta era tratada como grátis e perdia o filtro das Américas. Agora vale o último plano confirmado da mesma conta.
+
 ## [2.1.17] - 2026-12-24
 
 ### Segurança

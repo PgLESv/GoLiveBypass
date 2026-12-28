@@ -194,6 +194,7 @@ declare global {
         planTitle?: string;
         isPaid?: boolean;
         avoidFreeMexico: boolean;
+        disabledRegions?: string[];
         startupSpeedTest?: boolean;
         routePreference?: 'auto' | 'manual';
         /** Perfil Proton ja gerado no disco (username + wireguard.conf). */
@@ -302,6 +303,7 @@ const compactWindowToggle = document.getElementById('compactWindowToggle') as HT
 const autoFailoverToggle = document.getElementById('autoFailoverToggle') as HTMLInputElement | null;
 const avoidFreeMexicoRow = document.getElementById('avoidFreeMexicoRow') as HTMLElement | null;
 const avoidFreeMexicoToggle = document.getElementById('avoidFreeMexicoToggle') as HTMLInputElement | null;
+const regionToggles = Array.from(document.querySelectorAll<HTMLInputElement>('#protonRegions input'));
 const startupSpeedTestToggle = document.getElementById('startupSpeedTestToggle') as HTMLInputElement | null;
 if (avoidFreeMexicoRow) avoidFreeMexicoRow.hidden = platform !== 'win32';
 const settingsBtn = document.getElementById('settingsBtn') as HTMLButtonElement | null;
@@ -886,12 +888,24 @@ async function refreshAutoUpdate() {
   }
 }
 
+function syncRegionToggles(disabled: readonly string[] = []): void {
+  for (const toggle of regionToggles) toggle.checked = !disabled.includes(toggle.dataset.region ?? '');
+  lockLastRegionToggle();
+}
+
+/** Sem nenhuma região não haveria rota para testar: a última ligada fica travada. */
+function lockLastRegionToggle(): void {
+  const enabled = regionToggles.filter((toggle) => toggle.checked);
+  for (const toggle of regionToggles) toggle.disabled = enabled.length === 1 && toggle.checked;
+}
+
 async function refreshAutoFailover() {
   try {
     const settings = await window.api.getProtonSettings();
     if (autoFailoverToggle) autoFailoverToggle.checked = settings.autoFailover !== false;
     if (avoidFreeMexicoToggle) avoidFreeMexicoToggle.checked = settings.avoidFreeMexico === true;
     if (startupSpeedTestToggle) startupSpeedTestToggle.checked = settings.startupSpeedTest !== false;
+    syncRegionToggles(settings.disabledRegions);
   } catch (err) {
     console.error(err);
   }
@@ -1795,6 +1809,7 @@ async function refreshProtonState(forcePlan = false) {
     if (autoFailoverToggle) autoFailoverToggle.checked = s.autoFailover !== false;
     if (avoidFreeMexicoToggle) avoidFreeMexicoToggle.checked = s.avoidFreeMexico === true;
     if (startupSpeedTestToggle) startupSpeedTestToggle.checked = s.startupSpeedTest !== false;
+    syncRegionToggles(s.disabledRegions);
     if (protonCountrySelect) renderProtonMeasuredRouteOptions();
     protonProfileReady = s.profileReady === true;
 
@@ -2549,6 +2564,21 @@ avoidFreeMexicoToggle?.addEventListener('change', async () => {
     avoidFreeMexicoToggle.checked = !avoidFreeMexicoToggle.checked;
   }
 });
+
+for (const toggle of regionToggles) {
+  toggle.addEventListener('change', async () => {
+    lockLastRegionToggle();
+    try {
+      const disabledRegions = regionToggles.filter((item) => !item.checked).map((item) => item.dataset.region);
+      if (!await window.api.setProtonSettings({ disabledRegions })) throw new Error('preferência não gravada');
+      protonRouteDiscoveryRetryPending = true;
+      flushProtonRouteDiscovery();
+    } catch {
+      toggle.checked = !toggle.checked;
+      lockLastRegionToggle();
+    }
+  });
+}
 
 
 window.api.onRefreshAutoUpdate?.(refreshAutoUpdate);
