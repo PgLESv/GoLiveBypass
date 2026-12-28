@@ -68,6 +68,7 @@ WIREGUARD_GO_CLI="${WIREGUARD_GO_CLI:-}"
 NETNS_NAME="discord-vpn"
 WG_IF="wg-discord"
 NONINTERACTIVE=0
+NO_SUDO=0
 # Janela curta para o namespace/interface e o primeiro caminho WireGuard se
 # acomodarem antes de o Electron do Discord iniciar o updater.
 TUNNEL_STARTUP_SETTLE_SECONDS=2
@@ -572,6 +573,9 @@ while [ $# -gt 0 ]; do
         # pkexec ou sudo interativo. Se nao houver autorizacao ja reutilizavel,
         # falham como telemetria indisponivel e deixam a sessao intacta.
         --non-interactive) NONINTERACTIVE=1 ;;
+        # Depois de uma recusa do `sudo -n`, a GUI consulta com esta opcao: o sudo
+        # registra cada recusa no journal, mesmo com a saida descartada (#532).
+        --no-sudo) NO_SUDO=1 ;;
         --refresh-route) MODE="refresh" ;;
         --refresh-route-from) MODE="refresh"; WG_CONF_CLI="${2:-}"; shift ;;
         --check-update) MODE="check-update" ;;
@@ -1750,11 +1754,18 @@ elevate_readonly() {
     if [ "$(id -u)" -eq 0 ]; then
         "$@"
     elif [ "$NONINTERACTIVE" -eq 1 ]; then
+        [ "${NO_SUDO:-0}" -eq 0 ] || return 1
         have sudo || return 1
         "$SUDO_BIN" -n "$@"
     else
         elevate "$@"
     fi
+}
+
+# Da para ler o tunel agora sem pedir senha? Separa "sem permissao para consultar" de "tunel
+# inativo", que na sonda davam a mesma resposta.
+readonly_sudo_allowed() {
+    [ "${NO_SUDO:-0}" -eq 0 ] && have sudo && "$SUDO_BIN" -n true 2>/dev/null
 }
 # ======================= WireGuard de usuario (wireguard-go)
 # O modulo do kernel nao e a unica forma de existir um device WireGuard. Um kernel recem
@@ -2339,7 +2350,7 @@ discord_dirs() {
     if [ -r "${XDG_DATA_HOME:-$_USER_HOME/.local/share}/rustcord/install-path" ]; then
         IFS= read -r rc_recorded < "${XDG_DATA_HOME:-$_USER_HOME/.local/share}/rustcord/install-path" || true
     fi
-    for nat_flav in rustcord discord-phoenix; do
+    for nat_flav in rustcord discord-phoenix sunbird; do
         for nat_bin in \
             "$([ "$nat_flav" = "rustcord" ] && printf '%s' "$rc_recorded" || true)" \
             "${XDG_BIN_HOME:-$_USER_HOME/.local/bin}/$nat_flav" \
@@ -2927,17 +2938,17 @@ wg_stats_json() {
     fi
     local dump
     if [ "$(id -u)" -eq 0 ]; then
-        dump="$(ip netns exec "$NETNS_NAME" wg show "$WG_IF" dump 2>/dev/null)"
+        dump="$(ip netns exec "$NETNS_NAME" wg show "$WG_IF" dump 2>/dev/null)" || dump=""
     # Durante a ativacao a senha pode ter sido aceita pela janela, mas a politica
     # local pode recusar `sudo -n` no comando seguinte (timestamp por TTY/zero).
     # Reutiliza a mesma elevacao apenas nesta execucao; uma chamada isolada de
     # --status continua sem pedir senha nem alterar o sistema.
     elif [ "$SUDO_AUTH_READY" -eq 1 ]; then
-        dump="$(elevate ip netns exec "$NETNS_NAME" wg show "$WG_IF" dump 2>/dev/null)"
-    elif have sudo && "$SUDO_BIN" -n true 2>/dev/null; then
-        dump="$("$SUDO_BIN" -n ip netns exec "$NETNS_NAME" wg show "$WG_IF" dump 2>/dev/null)"
+        dump="$(elevate ip netns exec "$NETNS_NAME" wg show "$WG_IF" dump 2>/dev/null)" || dump=""
+    elif readonly_sudo_allowed; then
+        dump="$("$SUDO_BIN" -n ip netns exec "$NETNS_NAME" wg show "$WG_IF" dump 2>/dev/null)" || dump=""
     else
-        printf '{"ok":false,"error":"sem privilegio para ler (precisa root ou sudo sem senha)"}'
+        printf '{"ok":false,"permissionDenied":true,"error":"sem privilegio para ler (precisa root ou sudo sem senha)"}'
         return 0
     fi
     local linha2 handshake rx tx agora idade
@@ -2983,6 +2994,7 @@ discord_running() {
     pgrep -x discordptb >/dev/null 2>&1 && return 0
     pgrep -x rustcord >/dev/null 2>&1 && return 0
     pgrep -x discord-phoenix >/dev/null 2>&1 && return 0
+    pgrep -x sunbird >/dev/null 2>&1 && return 0
 
     # Clientes oficiais e paralelos podem usar um Electron generico, cujo nome nao identifica
     # o app. A raiz da instalacao comparada com /proc/PID/exe evita confundir
@@ -3177,6 +3189,9 @@ running_flav() {
         rustcord|discord-phoenix)
             pgrep -x "$flav" >/dev/null 2>&1
             ;;
+        sunbird)
+            pgrep -x sunbird >/dev/null 2>&1 || pgrep -x discord-phoenix >/dev/null 2>&1
+            ;;
         *) return 1 ;;
     esac
 }
@@ -3245,6 +3260,11 @@ discord_pid_flav() {
             ;;
         rustcord|discord-phoenix)
             pid="$(pgrep -x "$flav" 2>/dev/null | head -n1 || true)"
+            [ -n "$pid" ] && { printf '%s\n' "$pid"; return 0; }
+            ;;
+        sunbird)
+            pid="$(pgrep -x sunbird 2>/dev/null | head -n1 || true)"
+            [ -z "$pid" ] && pid="$(pgrep -x discord-phoenix 2>/dev/null | head -n1 || true)"
             [ -n "$pid" ] && { printf '%s\n' "$pid"; return 0; }
             ;;
     esac
@@ -3353,6 +3373,7 @@ stop_discord() {
     pkill -x discordptb 2>/dev/null || true
     pkill -x rustcord 2>/dev/null || true
     pkill -x discord-phoenix 2>/dev/null || true
+    pkill -x sunbird 2>/dev/null || true
     if have systemctl; then
         systemctl stop 'discord-vpn-*' 2>/dev/null || true
     fi
@@ -3389,6 +3410,7 @@ stop_discord() {
     pkill -9 -x discordptb 2>/dev/null || true
     pkill -9 -x rustcord 2>/dev/null || true
     pkill -9 -x discord-phoenix 2>/dev/null || true
+    pkill -9 -x sunbird 2>/dev/null || true
     kill_parallel_by_path -9
     manual_pid="$(manual_pid_for_target 2>/dev/null || true)"
     if [ -n "$manual_pid" ]; then
@@ -4100,7 +4122,12 @@ wireguard_gateway_probe() {
         return 1
     fi
     if ! elevate_readonly ip netns exec "$NETNS_NAME" wg show "$WG_IF" >/dev/null 2>&1; then
-        printf '%s\n' '{"ready":false,"state":"tunnel_down","error":"interface WireGuard inativa"}'
+        # So quem falhou paga a segunda pergunta: quando a leitura da certo, nenhuma chamada a mais.
+        if [ "$(id -u)" -ne 0 ] && [ "${NONINTERACTIVE:-0}" -eq 1 ] && ! readonly_sudo_allowed; then
+            printf '%s\n' '{"ready":false,"state":"permission_denied","permissionDenied":true,"error":"sem permissao para consultar o tunel"}'
+        else
+            printf '%s\n' '{"ready":false,"state":"tunnel_down","error":"interface WireGuard inativa"}'
+        fi
         return 1
     fi
     code="$(elevate_readonly ip netns exec "$NETNS_NAME" curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 8 https://gateway.discord.gg 2>/dev/null || true)"
@@ -4212,7 +4239,7 @@ target_can_launch() {
         return 0
     fi
     case "$flav" in
-        equibop|vesktop|legcord|rustcord|discord-phoenix)
+        equibop|vesktop|legcord|rustcord|discord-phoenix|sunbird)
             if [ -n "$resources" ] && [ -x "$resources/$flav" ]; then
                 return 0
             fi
@@ -4360,7 +4387,7 @@ start_discord() {
     elif [ -n "$linha" ]; then
         flav="$(printf '%s' "$linha" | cut -d'|' -f2)"
         case "$flav" in
-            equibop|vesktop|legcord|rustcord|discord-phoenix)
+            equibop|vesktop|legcord|rustcord|discord-phoenix|sunbird)
                 if [ -n "$resources" ] && [ -x "$resources/$flav" ]; then
                     target_cmd="$resources/$flav"
                 elif have "$flav"; then
@@ -4618,6 +4645,7 @@ rotulo_flavour() {
         legcord)       printf 'Legcord' ;;
         rustcord)      printf 'RustCord' ;;
         discord-phoenix) printf 'Discord Phoenix' ;;
+        sunbird)       printf 'Sunbird' ;;
         *)             printf '%s' "$1" ;;
     esac
 }
@@ -4782,7 +4810,8 @@ if [ "$MODE" = "status" ]; then
             discord_pid=""
             if discord_pid="$(discord_pid_flav "$flav" "$id" "$resources" 2>/dev/null)"; then
                 running="sim"
-                if netns_pid="$(discord_netns_pid_flav "$flav" "$id" "$resources")"; then
+                # Sem namespace nao ha o que provar, e a prova elevada so geraria recusas do sudo.
+                if [ "$netns_json" = true ] && netns_pid="$(discord_netns_pid_flav "$flav" "$id" "$resources")"; then
                     in_namespace="sim"
                     discord_pid="$netns_pid"
                 fi
@@ -4805,7 +4834,7 @@ if [ "$MODE" = "status" ]; then
     printf '  [Tunel WireGuard do Discord]\n' >&2
     if netns_exists; then
         printf '  [✓] Namespace "%s" ATIVO.\n' "$NETNS_NAME" >&2
-        if [ "$(id -u)" -eq 0 ] || (have sudo && "$SUDO_BIN" -n true 2>/dev/null); then
+        if [ "$(id -u)" -eq 0 ] || readonly_sudo_allowed; then
             vpn_ip="$("$SUDO_BIN" ip netns exec "$NETNS_NAME" curl -s -m 4 https://api.ipify.org 2>/dev/null || echo "N/A")"
             vpn_loc="$("$SUDO_BIN" ip netns exec "$NETNS_NAME" curl -s -m 4 https://cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E '^loc=' | cut -d= -f2 || echo "N/A")"
             printf '    IP no Discord: %s\n' "$vpn_ip" >&2

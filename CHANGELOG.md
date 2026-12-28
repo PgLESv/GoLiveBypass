@@ -14,6 +14,13 @@ segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 - **Conta paga testava servidores grátis do mundo inteiro, inclusive do Japão.** Quando a consulta do plano à Proton demorava mais de 10 s, a conta era tratada como grátis e perdia o filtro das Américas. Agora vale o último plano confirmado da mesma conta.
 
+### Sincronização Upstream (GoLiveBypass 2.0.24)
+
+- **Discord Sunbird** na GUI, no Windows e no Linux: detectado, listado no seletor de cliente e aberto dentro do túnel.
+- **Windows:** o Discord Phoenix volta quando era ele que estava aberto, em vez do Discord comum.
+- **Windows:** Vesktop, Equibop, Legcord, Serein e RustCord não fecham mais junto com o app. "Otimizar rota" reabre o cliente que estava em uso.
+- **Linux:** as verificações em segundo plano não enchem mais o journal com recusas do `sudo`, e a falta de permissão para consultar deixa de ser confundida com túnel inativo.
+
 ## [2.1.17] - 2026-12-24
 
 ### Segurança

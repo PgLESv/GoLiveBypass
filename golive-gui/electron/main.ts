@@ -16,6 +16,7 @@ import fs from "fs";
 import { randomUUID } from "crypto";
 import { execFile, execFileSync, execSync, spawn } from "child_process";
 import { runScript } from "./linux-helper";
+import { createLinuxReadAccess } from "./linux-read-access";
 import {
   applyPendingUpdate,
   checkWindowsUpdate,
@@ -42,6 +43,7 @@ import { ProtonOptimizationCoordinator } from "./proton-optimization";
 import { restoreBypassOnStartup, type StartupOptimizationResult } from "./startup-restore";
 import { findWindowsDiscordInstall } from "./windows-discord-install";
 import { clientDisplayLabel, normalizePreferredDiscordClient, selectLaunchInstalls } from "./discord-client-selection";
+import { findOpenDiscords, opensPhoenix } from "./open-phoenix";
 import { assembleWindowsDiscoverySnapshotFromRaw, collectWindowsDiscoveryPowerShell, collectWindowsDiscoveryPowerShellAsync, collectWindowsDiscoverySnapshot, createWindowsDiscoveryCache, failedWindowsDiscoveryRawFor, rootsForEnvironment, toPublicWindowsDiscoveryInstall, windowsSquirrelUpdaterPath, type WindowsDiscoveryEnvironment, type WindowsDiscoveryRaw, type WindowsDiscoverySnapshot, type WindowsDiscoverySnapshotCollectors } from "./windows-discord-discovery";
 import { shouldAskRoutePreference } from "./route-preference-prompt";
 import { argsExperimentaisDoDiscord } from "./discord-args";
@@ -272,12 +274,13 @@ const FLAVOURS = ["Discord", "DiscordPTB", "DiscordCanary"];
 // Vencord/Equicord em si sao builds que usam o plugin.
 const PARALLEL_APPS = ["Vesktop", "Equibop", "Legcord"];
 // Clientes Discord nativos (sem Electron, sem app.asar): nunca recebem injecao, apenas o
-// tunel por aplicativo (AllowedApps no Windows). Serein, RustCord e DiscordPhoenix
+// tunel por aplicativo (AllowedApps no Windows). Serein, RustCord, DiscordPhoenix e Sunbird
 // instalam executavel plano sem pasta resources/.
-const NATIVE_TUNNEL_APPS = ["Serein", "RustCord", "DiscordPhoenix"];
+const NATIVE_TUNNEL_APPS = ["Serein", "RustCord", "DiscordPhoenix", "Sunbird"];
 const ALL_APPS = [...FLAVOURS, ...PARALLEL_APPS, ...NATIVE_TUNNEL_APPS];
 
 let lastRunningFlavoursBeforeKill: string[] = [];
+let lastOpenPhoenixBeforeKill: DiscordInstall[] = [];
 
 function getPreferredDiscordClient(): string {
   return normalizePreferredDiscordClient(readSharedSettings().preferredDiscordClient, ALL_APPS);
@@ -301,12 +304,15 @@ function runningFlavoursFromImages(running: ReadonlySet<string>): string[] {
 
 async function captureRunningFlavoursBeforeKill(): Promise<void> {
   if (!IS_WINDOWS) return;
-  try {
-    const imagens = await listRunningImageNamesAsync();
-    lastRunningFlavoursBeforeKill = imagens ? runningFlavoursFromImages(imagens) : [];
-  } catch {
-    lastRunningFlavoursBeforeKill = [];
-  }
+  const imagens = await listRunningImageNamesAsync();
+  const discords = await findOpenDiscords(process.env.LOCALAPPDATA, FLAVOURS);
+  // O tasklist tambem falhou no log do #530. Sem ele, vale o que o disco mostrou.
+  const abertos = imagens ? runningFlavoursFromImages(imagens) : discords.map(({ flavour }) => flavour);
+  // Otimizar a rota fecha o Discord para medir e de novo para trocar. Na segunda vez nao ha nada
+  // aberto, e continua valendo o que a primeira viu, ate startDiscordAndConfirm usar.
+  if (abertos.length === 0) return;
+  lastRunningFlavoursBeforeKill = abertos;
+  lastOpenPhoenixBeforeKill = discords.flatMap(({ flavour, phoenix }) => (phoenix ? [{ flavour, resources: "", exePath: phoenix }] : []));
 }
 const windowsDiscoveryCollectors: WindowsDiscoverySnapshotCollectors = {
   collectPowerShell: () => collectWindowsDiscoveryPowerShell(),
@@ -654,6 +660,7 @@ let linuxStatusCache: { value: string; expiresAt: number } | null = null;
 let linuxStatusGeneration = 0;
 let linuxStatusLastLog = "";
 let linuxStatusLastLogAt = 0;
+const linuxReadAccess = createLinuxReadAccess(runScript);
 let linuxHealthTimer: ReturnType<typeof setInterval> | null = null;
 let linuxHealthInFlight = false;
 // O watchdog roda a cada 15s; o limitador deixa no log a primeira falha, a troca de motivo e o
@@ -1279,19 +1286,25 @@ function startDiscord(install: DiscordInstall) {
     // buffer do exec enchia), o pipe quebrava, e qualquer log de excecao do processo
     // principal do Discord virava EPIPE fatal ("A JavaScript error occurred in the main
     // process", relato real). O Discord precisa nascer sem pipe nenhum para nos: stdio
-    // ignorado e sem referencia. Sem detached de proposito: no Windows ele faz o filho
-    // sair na hora em alguns ambientes, e aqui ele nao falta.
+    // ignorado e sem referencia. O iniciador vai sem detached de proposito: no Windows ele
+    // faz o filho sair na hora em alguns ambientes, e ali ele nao falta.
     if (isMac && install.bundlePath) {
       spawn("open", [install.bundlePath], { stdio: "ignore" }).unref();
     } else if (install.exePath) {
       // Vazio por padrao. Com `experimentalDesativarQuic: true` no settings.json entra o
       // --disable-quic (flag Chromium) apenas para clientes Electron, nao para nativos.
-      const isNativeTunnelApp = NATIVE_TUNNEL_APPS.includes(install.flavour);
+      const phoenix = opensPhoenix(install.exePath);
+      const isNativeTunnelApp = NATIVE_TUNNEL_APPS.includes(install.flavour) || phoenix;
       const args = isNativeTunnelApp ? [] : argsExperimentaisDoDiscord(readSharedSettings());
       if (args.length > 0) {
         logger.info("discord", "inicio.com_args_experimentais", { flavour: install.flavour, args: args.join(" ") });
       }
-      const child = spawn(install.exePath, args, { stdio: "ignore", windowsHide: true });
+      // O iniciador do Discord comum abre o cliente e sai. Os outros clientes abrem direto e
+      // continuam filhos da GUI: sem o detached, o Windows os encerraria junto com ela. O windowsHide
+      // fica de fora porque pode esconder a janela de um programa aberto direto.
+      const child = spawn(install.exePath, args, phoenix || !FLAVOURS.includes(install.flavour)
+        ? { stdio: "ignore", detached: true, cwd: path.dirname(install.exePath) }
+        : { stdio: "ignore", windowsHide: true });
       // spawn pode falhar depois de retornar (exe removido pelo updater/antivirus).
       // Sem listener, o EventEmitter gera excecao nao tratada e derruba a GUI.
       child.once("error", (error) => {
@@ -1317,6 +1330,12 @@ function windowsAllowedAppPaths(installs: DiscordInstall[]): string[] {
     // So o Update.exe desta instalacao: nome sem barra o WireSock casa por trecho do nome
     // do processo, e "Update.exe" solto pegava o Squirrel de outros apps e *Update.exe.
     apps.add(windowsSquirrelUpdaterPath(path.resolve(install.exePath)));
+    // O sunbird.exe inicia o Discord Phoenix (Discord.exe / discord-phoenix.exe): garante que
+    // o processo filho tambem entre no AllowedApps mesmo quando so o Sunbird foi descoberto.
+    if (install.flavour === "Sunbird" || /\\sunbird\.exe$/i.test(install.exePath)) {
+      apps.add("Discord.exe");
+      apps.add("discord-phoenix.exe");
+    }
   }
   // Controle da conta Proton usa a rede do host. Somente o probe copiado
   // para o diretorio do Discord acompanha a regra de tunel desse aplicativo.
@@ -1403,14 +1422,28 @@ function startWindowsRouteWatchdog() {
 // UI dizia que a recuperacao terminou, mas o usuario ficava com o Discord
 // fechado (por exemplo, se o updater removeu o exe entre scan e spawn).
 async function startDiscordAndConfirm(installs: DiscordInstall[], operation: string): Promise<boolean> {
+  // O Discord.exe da raiz e so um iniciador, e abria o Discord comum mesmo com o Phoenix em uso
+  // (#530, #537). A escolha do cliente continua a mesma. Se era o Phoenix dele que estava aberto, o
+  // Phoenix toma o lugar do iniciador.
+  const openPhoenix = lastOpenPhoenixBeforeKill.filter(({ exePath }) => diskFs.existsSync(exePath));
   const targetInstalls = IS_WINDOWS
-    ? selectLaunchInstalls(installs, getPreferredDiscordClient(), lastRunningFlavoursBeforeKill)
+    ? selectLaunchInstalls([...installs, ...openPhoenix], getPreferredDiscordClient(), lastRunningFlavoursBeforeKill)
+      .map((install) => openPhoenix.find(({ flavour }) => flavour === install.flavour) ?? install)
     : installs;
-  for (const install of targetInstalls) startDiscord(install);
+  lastRunningFlavoursBeforeKill = [];
+  lastOpenPhoenixBeforeKill = [];
+  for (const install of targetInstalls) {
+    if (IS_WINDOWS) {
+      logger.info("discord", "inicio", { operation, flavour: install.flavour, exe: discordscan.sanitizeDiscoveryPath(install.exePath) });
+    }
+    startDiscord(install);
+  }
   if (!IS_WINDOWS || targetInstalls.length === 0) return true;
-  const started = await waitUntilDiscordRunning();
+  // O Sunbird confere atualizacao antes de abrir o Phoenix, e baixa uns 40 MB quando tem uma.
+  const sunbird = targetInstalls.some(({ flavour, exePath }) => flavour === "Sunbird" || /\\sunbird\.exe$/i.test(exePath));
+  const started = await (sunbird ? waitUntilDiscordRunning(60, 1_000) : waitUntilDiscordRunning());
   if (!started) {
-    logger.error("discord", "reinicio.timeout", { operation, timeout_ms: 10_000 });
+    logger.error("discord", "reinicio.timeout", { operation, timeout_ms: sunbird ? 60_000 : 10_000 });
   }
   return started;
 }
@@ -1733,7 +1766,7 @@ async function getStatusAsync(options: WindowsDiscoveryReadOptions = { allowStal
 async function linuxWgStats(): Promise<WgTunnelStats> {
   const semDados: WgTunnelStats = { ok: false, handshakeAgoS: null, rxBytes: null, txBytes: null, endpoint: null };
   try {
-    const { code, stdout } = await runScript(["--status", "--json", "--non-interactive"]);
+    const { code, stdout } = await linuxReadAccess.read("--status");
     if (code !== 0) return { ...semDados, error: `script de status saiu com codigo ${code}` };
     const data = JSON.parse(stdout);
     const wg = data?.wg;
@@ -1753,22 +1786,26 @@ async function linuxWgStats(): Promise<WgTunnelStats> {
 }
 
 async function checkLinuxTunnelHealth(): Promise<{ healthy: boolean; reason: string }> {
-  const statusResult = await runScript(["--status", "--json", "--non-interactive"]);
+  const statusResult = await linuxReadAccess.read("--status");
   if (statusResult.code !== 0) return { healthy: false, reason: "script de status indisponível" };
   const data = JSON.parse(statusResult.stdout || "{}");
   const discords = Array.isArray(data.discords) ? data.discords : [];
   const discordInNamespace = discords.some((d: Record<string, unknown>) => d.running === "sim" && d.inNamespace === "sim");
-  let probeReady = false;
-  try {
-    const probe = await runScript(["--probe", "--json", "--non-interactive"]);
-    if (probe.stdout) probeReady = JSON.parse(probe.stdout).ready === true;
-  } catch { /* classificador produz a razão acionável */ }
   const wg = data?.wg ?? {};
+  let probeReady = false;
+  // Sem permissao de leitura, a sonda so repetiria a mesma resposta.
+  if (wg.permissionDenied !== true) {
+    try {
+      const probe = await linuxReadAccess.read("--probe");
+      if (probe.stdout) probeReady = JSON.parse(probe.stdout).ready === true;
+    } catch { /* classificador produz a razão acionável */ }
+  }
   return classifyLinuxHealth({
     netns: data?.netns === true,
     discordInNamespace,
     wg: {
       ok: wg.ok === true,
+      permissionDenied: wg.permissionDenied === true,
       handshakeAgoS: typeof wg.handshakeAgoS === "number" ? wg.handshakeAgoS : null,
       rxBytes: typeof wg.rxBytes === "number" ? wg.rxBytes : null,
       txBytes: typeof wg.txBytes === "number" ? wg.txBytes : null,
@@ -2628,7 +2665,7 @@ function linuxStatus(): Promise<string> {
   if (linuxStatusInFlight) return linuxStatusInFlight;
   if (linuxStatusCache && linuxStatusCache.expiresAt > now) return Promise.resolve(linuxStatusCache.value);
   const generation = ++linuxStatusGeneration;
-  const operation = runScript(["--status", "--json", "--non-interactive"])
+  const operation = linuxReadAccess.read("--status")
     .then(({ code, stdout, stderr }) => {
       if (code !== 0) {
         if (linuxStatusLogAllowed(`exit:${code}`)) {
@@ -3186,11 +3223,13 @@ function createLinuxPasswordFallback(
     // no dispose().
     // Cada spawn tem o proprio stderr: o provider_missing ou a senha recusada de
     // um spawn anterior da operacao nao podem reabrir a janela neste.
-    const spawnScript = (extraEnv: Record<string, string>) => {
+    const spawnScript = async (extraEnv: Record<string, string>) => {
       state.pending = "";
       state.providerMissing = false;
       state.guiPasswordRejected = false;
-      return runScript(args, forward, extraEnv);
+      const spawned = await runScript(args, forward, extraEnv);
+      if (spawned.code === 0) linuxReadAccess.retryAfterPassword();
+      return spawned;
     };
     const extraEnv: Record<string, string> = { GOLIVE_SUDO_UI: "1" };
     if (passFile) extraEnv.GOLIVE_SUDO_PASS_FILE = passFile;
@@ -3306,7 +3345,7 @@ async function linuxActivateInner(
   // que ficou orfa. Os resources sao lidos do --status --json (a injecao no Linux e do
   // script, nao do getDiscordInstalls).
   try {
-    const estado = await runScript(["--status", "--json", "--non-interactive"]);
+    const estado = await linuxReadAccess.read("--status");
     const data = JSON.parse(estado.stdout || "{}");
     // O alvo manual (fallback) pode nao ter `resources` no host: o filtro de caminho nao-vazio
     // evita gravar um marcador apontando para lugar nenhum.
@@ -3439,7 +3478,7 @@ ipcMain.handle("get-discord-clients", async () => {
     installedFlavours = [...new Set((await getDiscordInstallsAsync()).map((i) => i.flavour))];
   } else if (IS_LINUX) {
     try {
-      const { stdout } = await runScript(["--status", "--json", "--non-interactive"]);
+      const { stdout } = await linuxReadAccess.read("--status");
       const data = JSON.parse(stdout || "{}") as { discords?: Array<{ flavour?: string }> };
       const mapLinuxFlavour = (f: string) => {
         const lower = f.toLowerCase();
@@ -4176,7 +4215,7 @@ ipcMain.handle("test-wg-conf", async () => {
 
     if (status === "ACTIVE" && IS_LINUX) {
       try {
-        const probe = await runScript(["--probe", "--json", "--non-interactive"]);
+        const probe = await linuxReadAccess.read("--probe");
         readiness = JSON.parse(probe.stdout || "{}");
         const out = execSync(
           "ip netns exec discord-vpn curl -m 3 -s https://cloudflare.com/cdn-cgi/trace",
