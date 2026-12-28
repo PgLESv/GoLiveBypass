@@ -37,6 +37,18 @@ describe("workflow de release do plugin", () => {
     expect(upload).toContain("${{ steps.version.outputs.vencord_basename }}.zip.sha256");
   });
 
+  it("só publica com patch notes e os usa como corpo da release", () => {
+    expect(jobBlock("patch-notes")).toContain('"docs/releases/${RELEASE_TAG}.md"');
+    for (const job of ["windows", "linux", "release-assets"]) {
+      expect(jobBlock(job)).toContain("needs: patch-notes");
+    }
+    expect(jobBlock("release-assets")).toContain('body_path: "docs/releases/${{ inputs.tag }}.md"');
+    expect(jobBlock("beta-marcar")).toContain("${PATCH_NOTES}");
+    const { version } = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), "package.json"), "utf8"));
+    const notes = path.resolve(process.cwd(), "..", "docs", "releases", `v${version}.md`);
+    expect(fs.readFileSync(notes, "utf8").trim()).not.toBe("");
+  });
+
   it("faz beta-marcar aguardar todos os produtores de assets", () => {
     const marker = jobBlock("beta-marcar");
 

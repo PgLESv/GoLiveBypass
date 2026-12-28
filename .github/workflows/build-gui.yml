@@ -30,7 +30,24 @@ permissions:
   contents: write
 
 jobs:
+  patch-notes:
+    # Nenhuma release sai sem patch notes: os outros jobs dependem deste.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Exigir docs/releases/<tag>.md
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if ! grep -q '[^[:space:]]' "docs/releases/${RELEASE_TAG}.md"; then
+            echo "::error::Faltam os patch notes em docs/releases/${RELEASE_TAG}.md"
+            exit 1
+          fi
+
   windows:
+    needs: patch-notes
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -84,6 +101,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   linux:
+    needs: patch-notes
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -205,6 +223,7 @@ jobs:
     # userplugin Vencord e o bypass standalone "puro". Roda em paralelo com os
     # builds da GUI (sao independentes). No beta, todos os assets permanecem em
     # draft ate beta-marcar concluir a classificacao da release.
+    needs: patch-notes
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -261,6 +280,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: "${{ inputs.tag }}"
+          body_path: "docs/releases/${{ inputs.tag }}.md"
           draft: ${{ inputs.rascunho || inputs.canal == 'beta' }}
           files: |
             ${{ steps.version.outputs.vencord_basename }}.zip
@@ -283,9 +303,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          PATCH_NOTES="$(gh release view "${{ inputs.tag }}" --repo PgLESv/GoLiveBypass --json body --jq .body)"
           gh release edit "${{ inputs.tag }}" \
             --repo PgLESv/GoLiveBypass \
             --prerelease \
             --draft=false \
             --title "GoLiveBypass ${{ inputs.tag }}" \
-            --notes "**Canal: beta** — versão de teste para quem optou em \"Participar dos testes\" nas configurações da GUI (Windows e Linux). Não é oferecida a quem usa o canal estável. Encontrou algo estranho? Abra uma issue no GitHub com o diagnóstico copiado."
+            --notes "**Canal: beta** — versão de teste para quem optou em \"Participar dos testes\" nas configurações da GUI (Windows e Linux). Não é oferecida a quem usa o canal estável. Encontrou algo estranho? Abra uma issue no GitHub com o diagnóstico copiado.
+
+          ${PATCH_NOTES}"
